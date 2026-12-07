@@ -1,0 +1,1 @@
+{"L": 6000, "W": 1500, "pieces": [{"id": "LongBeam", "quantity": 2, "vertices": [[0, 0], [2100, 0], [2100, 320], [0, 320]]}, {"id": "CircleMed", "quantity": 2, "radius": 180}]}

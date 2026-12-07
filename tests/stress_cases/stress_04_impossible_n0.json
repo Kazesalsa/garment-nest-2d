@@ -1,0 +1,1 @@
+{"L": 6000, "W": 1500, "pieces": [{"id": "TooBig", "quantity": 1, "vertices": [[0, 0], [1800, 0], [1800, 1800], [0, 1800]]}, {"id": "SmallC", "quantity": 1, "radius": 50}]}

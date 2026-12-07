@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IT Hackathon 2026 — 2D Garment Marker Optimizer (C++20)</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b82f6;
+      --accent2: #10b981;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text);
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+    header .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+      border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: #1e293b; color: #93c5fd; border: 1px solid #334155;
+    }
+    .badge.ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+    .badge.err { background: #7f1d1d; color: #fca5a5; border-color: #dc2626; }
+    main {
+      display: grid; grid-template-columns: 330px 1fr; gap: 16px;
+      padding: 16px 24px; max-width: 1600px; margin: 0 auto;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px; margin-bottom: 14px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    select, input[type="number"], input[type="file"], button {
+      width: 100%; padding: 8px 10px; border-radius: 6px;
+      border: 1px solid #374151; background: #1f2937; color: var(--text); font-size: 13px;
+    }
+    button.primary {
+      background: var(--accent); border-color: #2563eb; font-weight: 600;
+      cursor: pointer; margin-top: 10px;
+    }
+    button.primary:hover { background: #2563eb; }
+    button.primary:disabled { opacity: 0.5; cursor: wait; }
+    button.secondary {
+      background: #1e293b; border-color: #334155; cursor: pointer; margin-top: 8px;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .kpis {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px;
+    }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    }
+    .kpi .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .canvas-wrap {
+      background: #0f172a; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; overflow: auto; min-height: 380px; position: relative;
+    }
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 10px; gap: 10px; flex-wrap: wrap;
+    }
+    .toolbar .group { display: flex; gap: 8px; align-items: center; }
+    .toolbar button { width: auto; padding: 6px 10px; font-size: 12px; margin: 0; }
+    #tooltip {
+      position: fixed; pointer-events: none; background: rgba(15, 23, 42, 0.95);
+      border: 1px solid #475569; padding: 6px 10px; border-radius: 6px;
+      font-size: 12px; display: none; z-index: 99;
+    }
+    pre.log {
+      background: #020617; color: #94a3b8; font-size: 11px; padding: 10px;
+      border-radius: 8px; max-height: 170px; overflow: auto; margin: 0;
+    }
+    .impact-box {
+      background: linear-gradient(135deg, #064e3b44, #1e3a8a44);
+      border: 1px solid #05966966; border-radius: 8px; padding: 10px; margin-top: 10px;
+      font-size: 12px; line-height: 1.6;
+    }
+    .impact-box strong { color: #6ee7b7; }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; }
+      .kpis { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>2D Irregular Garment Nesting Engine — IT Hackathon 2026</h1>
+      <div class="sub">Native C++20 Offline Solver · 180° Self-Pairing + Periodic Cylindrical Tiling + Windowed GLS + Umeyama 2D Checker</div>
+    </div>
+    <div id="verifyBadge" class="badge">Sẵn sàng kiểm chứng</div>
+  </header>
+
+  <main>
+    <aside>
+      <div class="card">
+        <h2>1. Dữ liệu đầu vào</h2>
+        <label for="sampleSelect">Chọn bộ dữ liệu mẫu</label>
+        <select id="sampleSelect"></select>
+        <label for="fileInput">Hoặc nạp file JSON đề bài</label>
+        <input id="fileInput" type="file" accept=".json" />
+        <div class="row">
+          <div>
+            <label for="timeLimit">Thời gian (giây)</label>
+            <input id="timeLimit" type="number" value="12" min="2" max="112" step="1" />
+          </div>
+          <div>
+            <label for="modeSelect">Chế độ thuật toán</label>
+            <select id="modeSelect">
+              <option value="auto">Auto (Flat + Mặt trụ + GLS)</option>
+              <option value="flat">Flat + GLS only</option>
+              <option value="periodic">Periodic Mặt trụ only</option>
+            </select>
+          </div>
+        </div>
+        <button id="solveBtn" class="primary">▶ Chạy Bộ Giải C++20</button>
+        <button id="downloadBtn" class="secondary" disabled>⬇ Tải JSON Kết Quả (%.10f)</button>
+      </div>
+
+      <div class="card">
+        <h2>2. Quy đổi giá trị cho xưởng PPJ Group</h2>
+        <div class="row">
+          <div>
+            <label for="fabricPrice">Giá vải (VND / m²)</label>
+            <input id="fabricPrice" type="number" value="85000" step="5000" />
+          </div>
+          <div>
+            <label for="sheetsPerDay">Số bàn cắt / ngày</label>
+            <input id="sheetsPerDay" type="number" value="60" step="10" />
+          </div>
+        </div>
+        <label for="baselineUtil">Hiệu suất baseline thủ công (%)</label>
+        <input id="baselineUtil" type="number" value="68" min="30" max="90" step="1" />
+        <div id="impactBox" class="impact-box">
+          Chạy bộ giải để tính lượng vải &amp; chi phí tiết kiệm cho dây chuyền may công nghiệp.
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Minh bạch thuật toán &amp; AI</h2>
+        <div style="font-size:12px; color:#cbd5e1; line-height:1.55;">
+          • <strong>100% Offline C++20</strong>, không dùng mô hình AI/LLM hay mạng nơ-ron trong quá trình giải.<br/>
+          • <strong>Đảm bảo toán học:</strong> Hình học chính xác Shewchuk <code>orient2d</code>, khớp cứng Umeyama 2D ($\le 10^{-6}\text{ mm}$), khe cắt $g \ge 1.002\text{ mm}$, kiểm tra chéo độc lập trước khi xuất file.
+        </div>
+      </div>
+    </aside>
+
+    <section>
+      <div class="kpis">
+        <div class="kpi"><div class="lbl">Số bộ hoàn chỉnh (n)</div><div class="val" id="kpiN">—</div><div class="sub" id="kpiPieces">0 mảnh</div></div>
+        <div class="kpi"><div class="lbl">Hiệu suất sử dụng vải</div><div class="val" id="kpiUtil">—</div><div class="sub" id="kpiStrat">Chưa chạy</div></div>
+        <div class="kpi"><div class="lbl">Diện tích dư (WA)</div><div class="val" id="kpiWA">—</div><div class="sub">mm²</div></div>
+        <div class="kpi"><div class="lbl">Khe cắt nhỏ nhất</div><div class="val" id="kpiGap">—</div><div class="sub">Yêu cầu ≥ 1.000 mm</div></div>
+        <div class="kpi"><div class="lbl">Thời gian &amp; Sai số khớp</div><div class="val" id="kpiTime">—</div><div class="sub" id="kpiFit">Umeyama err: —</div></div>
+      </div>
+
+      <div class="card" style="padding:12px;">
+        <div class="toolbar">
+          <div class="group">
+            <strong id="canvasTitle" style="font-size:13px;">Sơ đồ cắt vải [0, L] × [0, W]</strong>
+          </div>
+          <div class="group">
+            <label style="margin:0; font-size:12px;">Tô màu theo:</label>
+            <select id="colorMode" style="width:auto; padding:5px 8px; font-size:12px;">
+              <option value="piece">Loại chi tiết (piece_id)</option>
+              <option value="set">Bộ quần áo (set_id)</option>
+            </select>
+            <button id="zoomInBtn">+</button>
+            <button id="zoomOutBtn">−</button>
+            <button id="zoomResetBtn">100%</button>
+          </div>
+        </div>
+        <div class="canvas-wrap" id="canvasWrap">
+          <svg id="markerSvg" width="100%" height="340"></svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Log thời gian thực từ Binary C++20</h2>
+        <pre id="solverLog" class="log">Chờ lệnh chạy...</pre>
+      </div>
+    </section>
+  </main>
+
+  <div id="tooltip"></div>
+
+  <script>
+    const PALETTE = [
+      "#2563eb","#dc2626","#16a34a","#d97706","#7c3aed","#0891b2","#db2777","#65a30d",
+      "#ea580c","#4f46e5","#0d9488","#be123c","#ca8a04","#9333ea","#0284c7","#059669",
+      "#e11d48","#b45309","#6d28d9","#0369a1"
+    ];
+
+    let currentProblem = null;
+    let currentProblemName = "custom";
+    let currentResult = null;
+    let zoom = 1.0;
+
+    const sampleSelect = document.getElementById("sampleSelect");
+    const fileInput = document.getElementById("fileInput");
+    const solveBtn = document.getElementById("solveBtn");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const tooltip = document.getElementById("tooltip");
+
+    async function loadSamples() {
+      const res = await fetch("/api/samples");
+      const data = await res.json();
+      sampleSelect.innerHTML = "";
+      for (const s of data.samples) {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        opt.textContent = s.label;
+        sampleSelect.appendChild(opt);
+      }
+      if (data.samples.length > 0) {
+        await fetchSample(data.samples[0].id);
+      }
+    }
+
+    async function fetchSample(id) {
+      const res = await fetch(`/api/sample/${id}`);
+      currentProblem = await res.json();
+      currentProblemName = id;
+      document.getElementById("canvasTitle").textContent =
+        `${id} — Khổ vải ${currentProblem.L} × ${currentProblem.W} mm (${currentProblem.pieces.length} loại chi tiết)`;
+    }
+
+    sampleSelect.addEventListener("change", () => fetchSample(sampleSelect.value));
+    fileInput.addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      currentProblem = JSON.parse(await f.text());
+      currentProblemName = f.name.replace(/\.json$/i, "");
+      document.getElementById("canvasTitle").textContent =
+        `${currentProblemName} — Khổ vải ${currentProblem.L} × ${currentProblem.W} mm (${currentProblem.pieces.length} loại)`;
+    });
+
+    function updateImpact() {
+      const box = document.getElementById("impactBox");
+      if (!currentResult || !currentProblem) return;
+      const util = currentResult.check.util_pct || 0;
+      const base = parseFloat(document.getElementById("baselineUtil").value) || 68;
+      const price = parseFloat(document.getElementById("fabricPrice").value) || 85000;
+      const sheets = parseFloat(document.getElementById("sheetsPerDay").value) || 60;
+      const sheetM2 = (currentProblem.L * currentProblem.W) / 1e6;
+      const deltaPct = Math.max(0, util - base);
+      const savedM2PerSheet = sheetM2 * (deltaPct / 100.0);
+      const savedM2Day = savedM2PerSheet * sheets;
+      const savedVndMonth = savedM2Day * 26 * price;
+      const savedVndYear = savedVndMonth * 12;
+
+      box.innerHTML =
+        `So với baseline <strong>${base.toFixed(1)}%</strong> (+<strong>${deltaPct.toFixed(2)} pp</strong>):<br/>` +
+        `• Tiết kiệm mỗi ngày: <strong>${savedM2Day.toFixed(1)} m² vải</strong> (${sheets} bàn × ${sheetM2.toFixed(1)} m²)<br/>` +
+        `• Tiết kiệm / tháng (26 ngày): <strong>${Math.round(savedVndMonth).toLocaleString("vi-VN")} VND</strong><br/>` +
+        `• Quy đổi / năm (1 xưởng): <strong>${(savedVndYear / 1e9).toFixed(2)} tỷ VND</strong>`;
+    }
+
+    ["fabricPrice", "sheetsPerDay", "baselineUtil"].forEach(id => {
+      document.getElementById(id).addEventListener("input", updateImpact);
+    });
+
+    function renderSVG() {
+      const svg = document.getElementById("markerSvg");
+      if (!currentProblem || !currentResult) return;
+      const L = currentProblem.L, W = currentProblem.W;
+      const typeIdx = {}, typeRad = {};
+      currentProblem.pieces.forEach((p, idx) => {
+        typeIdx[p.id] = idx;
+        if ("radius" in p) typeRad[p.id] = p.radius;
+      });
+
+      const baseW = 1080 * zoom;
+      const scale = baseW / Math.max(L, 1);
+      const pad = 20;
+      const svgW = L * scale + 2 * pad;
+      const svgH = W * scale + 2 * pad;
+      svg.setAttribute("width", svgW);
+      svg.setAttribute("height", svgH);
+      svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
+
+      const colorMode = document.getElementById("colorMode").value;
+      const tx = x => pad + x * scale;
+      const ty = y => pad + (W - y) * scale;
+
+      let html = `<rect x="${pad}" y="${pad}" width="${L*scale}" height="${W*scale}" fill="#1e293b" stroke="#94a3b8" stroke-width="2"/>`;
+      for (const pl of currentResult.solution.placements) {
+        const idx = colorMode === "set" ? (pl.set_id - 1) : (typeIdx[pl.piece_id] || 0);
+        const col = PALETTE[idx % PALETTE.length];
+        const info = `set_id=${pl.set_id} | ${pl.piece_id}` + (pl.center ? ` (circle r=${typeRad[pl.piece_id]})` : ` (${pl.vertices.length}v)`);
+        if (pl.center) {
+          const r = (typeRad[pl.piece_id] || 10) * scale;
+          html += `<circle class="piece" data-info="${info}" cx="${tx(pl.center[0]).toFixed(2)}" cy="${ty(pl.center[1]).toFixed(2)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="0.74" stroke="#f8fafc" stroke-width="0.6"/>`;
+        } else {
+          const pts = pl.vertices.map(v => `${tx(v[0]).toFixed(2)},${ty(v[1]).toFixed(2)}`).join(" ");
+          html += `<polygon class="piece" data-info="${info}" points="${pts}" fill="${col}" fill-opacity="0.74" stroke="#f8fafc" stroke-width="0.6"/>`;
+        }
+      }
+      svg.innerHTML = html;
+
+      svg.querySelectorAll(".piece").forEach(el => {
+        el.addEventListener("mousemove", e => {
+          tooltip.style.display = "block";
+          tooltip.style.left = (e.clientX + 12) + "px";
+          tooltip.style.top = (e.clientY + 12) + "px";
+          tooltip.textContent = el.getAttribute("data-info");
+        });
+        el.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+      });
+    }
+
+    document.getElementById("colorMode").addEventListener("change", renderSVG);
+    document.getElementById("zoomInBtn").addEventListener("click", () => { zoom = Math.min(4, zoom * 1.25); renderSVG(); });
+    document.getElementById("zoomOutBtn").addEventListener("click", () => { zoom = Math.max(0.5, zoom / 1.25); renderSVG(); });
+    document.getElementById("zoomResetBtn").addEventListener("click", () => { zoom = 1.0; renderSVG(); });
+
+    solveBtn.addEventListener("click", async () => {
+      if (!currentProblem) return;
+      solveBtn.disabled = true;
+      solveBtn.textContent = "⏳ Đang tối ưu bằng C++20...";
+      document.getElementById("solverLog").textContent = "Đang chạy binary ./build/solver và kiểm chứng ./build/check_cli ...";
+      try {
+        const res = await fetch("/api/solve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            problem: currentProblem,
+            time_limit: parseFloat(document.getElementById("timeLimit").value) || 12,
+            mode: document.getElementById("modeSelect").value
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Solver error");
+        currentResult = data;
+
+        const chk = data.check;
+        const badge = document.getElementById("verifyBadge");
+        badge.className = "badge " + (chk.valid && chk.errors === 0 ? "ok" : "err");
+        badge.textContent = chk.valid && chk.errors === 0
+          ? `✓ HỢP LỆ (0 lỗi · Umeyama Checker)`
+          : `✗ KHÔNG HỢP LỆ (${chk.errors} lỗi)`;
+
+        document.getElementById("kpiN").textContent = chk.n;
+        document.getElementById("kpiPieces").textContent = `${data.solution.placements.length} mảnh`;
+        document.getElementById("kpiUtil").textContent = `${chk.util_pct.toFixed(2)}%`;
+        document.getElementById("kpiStrat").textContent = `Chiến lược: ${data.winning_strategy}`;
+        document.getElementById("kpiWA").textContent = Math.round(chk.WA).toLocaleString("vi-VN");
+        document.getElementById("kpiGap").textContent = chk.min_gap > 0 ? `${chk.min_gap.toFixed(4)} mm` : "—";
+        document.getElementById("kpiTime").textContent = `${data.runtime_s.toFixed(2)}s`;
+        document.getElementById("kpiFit").textContent = `Umeyama err: ${chk.max_fit_err.toExponential(1)}`;
+        document.getElementById("solverLog").textContent = data.log || "Hoàn tất.";
+        downloadBtn.disabled = false;
+
+        renderSVG();
+        updateImpact();
+      } catch (err) {
+        document.getElementById("solverLog").textContent = "Lỗi: " + err.message;
+      } finally {
+        solveBtn.disabled = false;
+        solveBtn.textContent = "▶ Chạy Bộ Giải C++20";
+      }
+    });
+
+    downloadBtn.addEventListener("click", () => {
+      if (!currentResult) return;
+      const blob = new Blob([JSON.stringify(currentResult.solution)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${currentProblemName}_solution.json`;
+      a.click();
+    });
+
+    loadSamples();
+  </script>
+</body>
+</html>
