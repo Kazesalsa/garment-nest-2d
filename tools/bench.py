@@ -128,28 +128,31 @@ def parse_checker_line(line: str):
 
 
 def run_one(args):
-    json_path, out_dir, time_limit, mode, seed = args
+    json_path, out_dir, time_limit, mode, seed, solver_threads, no_ml = args
     name = json_path.stem
-    out_path = out_dir / f"{name}_{mode}.json"
+    suffix = f"{mode}_t{solver_threads}" + ("_noml" if no_ml else "")
+    out_path = out_dir / f"{name}_{suffix}.json"
     L, W, a_set, n_inst, n_naive, n_tight = compute_bounds(json_path)
 
+    cmd = [
+        str(SOLVER_BIN),
+        str(json_path),
+        str(out_path),
+        "--time",
+        str(time_limit),
+        "--mode",
+        mode,
+        "--seed",
+        str(seed),
+        "--threads",
+        str(solver_threads),
+        "--verbose",
+    ]
+    if no_ml:
+        cmd.append("--no-ml")
+
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        [
-            str(SOLVER_BIN),
-            str(json_path),
-            str(out_path),
-            "--time",
-            str(time_limit),
-            "--mode",
-            mode,
-            "--seed",
-            str(seed),
-            "--verbose",
-        ],
-        capture_output=True,
-        text=True,
-    )
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     elapsed = time.perf_counter() - t0
 
     src = "unknown"
@@ -191,9 +194,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default="smoke", choices=["stress", "ood", "smoke", "stratified50"])
     ap.add_argument("--time", type=float, default=15.0)
-    ap.add_argument("--mode", default="auto", choices=["auto", "flat", "periodic"])
+    ap.add_argument("--mode", default="auto", choices=["auto", "flat", "periodic", "baseline"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--no-ml", action="store_true")
     ap.add_argument("--csv", default="")
     args = ap.parse_args()
 
@@ -201,8 +206,11 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     files = select_files(args.suite)
 
-    print(f"=== BENCHMARK suite={args.suite} ({len(files)} files) mode={args.mode} time={args.time}s workers={args.workers} ===")
-    tasks = [(p, out_dir, args.time, args.mode, args.seed) for p in files]
+    print(
+        f"=== BENCHMARK suite={args.suite} ({len(files)} files) mode={args.mode} "
+        f"time={args.time}s workers={args.workers} threads={args.threads} ml={not args.no_ml} ==="
+    )
+    tasks = [(p, out_dir, args.time, args.mode, args.seed, args.threads, args.no_ml) for p in files]
 
     results = []
     if args.workers <= 1:

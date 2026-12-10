@@ -34,10 +34,23 @@ struct PieceSpec {
     std::vector<Pt> vertices;     // Original CCW vertices if is_circle == false
 };
 
+struct ObstacleSpec {
+    std::string id;
+    std::vector<Pt> vertices;     // World-space polygon vertices (fabric defect / no-cut zone)
+};
+
+struct ConstraintProfile {
+    double custom_gap = 1.0;      // Default official g = 1.0 mm (extensible for Finals)
+    bool has_angle_lock = false;  // Ready for grainline angle restrictions if added in Finals
+    std::vector<std::pair<double, double>> allowed_deg_intervals; // [lo_deg, hi_deg]
+};
+
 struct ProblemInput {
     double L = 6000.0;
     double W = 1500.0;
     std::vector<PieceSpec> pieces;
+    std::vector<ObstacleSpec> obstacles; // Optional fabric defect zones (empty in standard mode)
+    ConstraintProfile constraints;
 };
 
 struct PlacementOut {
@@ -251,6 +264,46 @@ public:
         return ps;
     }
 
+    std::vector<ObstacleSpec> parse_obstacles_array() {
+        std::vector<ObstacleSpec> obs_list;
+        expect('[');
+        if (peek() == ']') {
+            ++pos_;
+            return obs_list;
+        }
+        int idx = 0;
+        while (true) {
+            ObstacleSpec ob;
+            ob.id = "defect_" + std::to_string(++idx);
+            if (peek() == '[') {
+                ob.vertices = parse_points();
+            } else {
+                expect('{');
+                if (peek() == '}') {
+                    ++pos_;
+                } else {
+                    while (true) {
+                        std::string k = parse_string();
+                        expect(':');
+                        if (k == "id") ob.id = parse_string();
+                        else if (k == "vertices") ob.vertices = parse_points();
+                        else skip_value();
+                        char c = peek();
+                        if (c == ',') { ++pos_; }
+                        else if (c == '}') { ++pos_; break; }
+                        else throw std::runtime_error("Expected ',' or '}' in obstacle object");
+                    }
+                }
+            }
+            if (ob.vertices.size() >= 3) obs_list.push_back(std::move(ob));
+            char c = peek();
+            if (c == ',') { ++pos_; }
+            else if (c == ']') { ++pos_; break; }
+            else throw std::runtime_error("Expected ',' or ']' in obstacles array");
+        }
+        return obs_list;
+    }
+
     ProblemInput parse_problem() {
         ProblemInput prob;
         bool has_pieces = false;
@@ -277,6 +330,10 @@ public:
                         else throw std::runtime_error("Expected ',' or ']' in pieces array");
                     }
                 }
+            } else if (key == "obstacles" || key == "defects") {
+                prob.obstacles = parse_obstacles_array();
+            } else if (key == "gap") {
+                prob.constraints.custom_gap = parse_number();
             } else {
                 skip_value();
             }

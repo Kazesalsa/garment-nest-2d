@@ -1,5 +1,5 @@
 CXX      := g++
-CXXFLAGS := -O3 -march=native -std=c++20 -Wall -Wextra
+CXXFLAGS := -O3 -march=native -std=c++20 -pthread -Wall -Wextra
 
 BUILD := build
 
@@ -10,7 +10,7 @@ all: $(BUILD)/solver $(BUILD)/check_cli
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/solver: src/solver.cpp src/cde.hpp src/checker.hpp src/geom.hpp src/json_io.hpp | $(BUILD)
+$(BUILD)/solver: src/solver.cpp src/barrier_vbd.hpp src/geobandit.hpp src/cde.hpp src/checker.hpp src/geom.hpp src/json_io.hpp src/meta_router.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) src/solver.cpp -o $@
 
 $(BUILD)/check_cli: tools/check_cli.cpp src/checker.hpp src/geom.hpp src/json_io.hpp | $(BUILD)
@@ -19,7 +19,7 @@ $(BUILD)/check_cli: tools/check_cli.cpp src/checker.hpp src/geom.hpp src/json_io
 $(BUILD)/test_milestone_a: tests/test_milestone_a.cpp src/checker.hpp src/geom.hpp src/json_io.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_milestone_a.cpp -o $@
 
-$(BUILD)/test_cde: tests/test_cde.cpp src/cde.hpp src/checker.hpp src/geom.hpp src/json_io.hpp | $(BUILD)
+$(BUILD)/test_cde: tests/test_cde.cpp src/barrier_vbd.hpp src/geobandit.hpp src/cde.hpp src/checker.hpp src/geom.hpp src/json_io.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_cde.cpp -o $@
 
 test: $(BUILD)/test_milestone_a $(BUILD)/test_cde

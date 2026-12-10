@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>IT Hackathon 2026 — 2D Garment Marker Optimizer (C++20)</title>
+  <title>IT Hackathon 2026 — V6 Co-Nesting &amp; Min-Gap Inspector (C++20)</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -24,6 +24,7 @@
     header {
       display: flex; align-items: center; justify-content: space-between;
       padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border);
+      gap: 12px; flex-wrap: wrap;
     }
     header h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
     header .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
@@ -35,29 +36,41 @@
     .badge.ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
     .badge.err { background: #7f1d1d; color: #fca5a5; border-color: #dc2626; }
     main {
-      display: grid; grid-template-columns: 330px 1fr; gap: 16px;
-      padding: 16px 24px; max-width: 1600px; margin: 0 auto;
+      display: grid; grid-template-columns: 350px 1fr; gap: 16px;
+      padding: 16px 24px; max-width: 1650px; margin: 0 auto;
     }
     .card {
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 10px; padding: 14px; margin-bottom: 14px;
     }
-    .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+    .card h2 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
     label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
     select, input[type="number"], input[type="file"], button {
       width: 100%; padding: 8px 10px; border-radius: 6px;
       border: 1px solid #374151; background: #1f2937; color: var(--text); font-size: 13px;
     }
+    button { cursor: pointer; }
     button.primary {
-      background: var(--accent); border-color: #2563eb; font-weight: 600;
-      cursor: pointer; margin-top: 10px;
+      background: var(--accent); border-color: #2563eb; font-weight: 600; margin-top: 10px;
     }
     button.primary:hover { background: #2563eb; }
     button.primary:disabled { opacity: 0.5; cursor: wait; }
     button.secondary {
-      background: #1e293b; border-color: #334155; cursor: pointer; margin-top: 8px;
+      background: #1e293b; border-color: #334155; margin-top: 8px;
+    }
+    button.secondary:hover { background: #334155; }
+    button.warn-btn {
+      background: #78350f; border-color: #d97706; color: #fef3c7; font-weight: 600;
+    }
+    button.warn-btn.active {
+      background: #dc2626; border-color: #ef4444; color: #fff;
+    }
+    button.inspect-btn {
+      background: #1e3a8a; border-color: #3b82f6; color: #dbeafe; font-weight: 600;
     }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+    .preset-row button { font-size: 11.5px; padding: 6px 8px; margin: 0; }
     .kpis {
       display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px;
     }
@@ -69,13 +82,15 @@
     .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
     .canvas-wrap {
       background: #0f172a; border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px; overflow: auto; min-height: 380px; position: relative;
+      padding: 12px; overflow: auto; min-height: 360px; position: relative;
+      user-select: none;
     }
+    .canvas-wrap.drawing { cursor: crosshair; }
     .toolbar {
       display: flex; align-items: center; justify-content: space-between;
       margin-bottom: 10px; gap: 10px; flex-wrap: wrap;
     }
-    .toolbar .group { display: flex; gap: 8px; align-items: center; }
+    .toolbar .group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .toolbar button { width: auto; padding: 6px 10px; font-size: 12px; margin: 0; }
     #tooltip {
       position: fixed; pointer-events: none; background: rgba(15, 23, 42, 0.95);
@@ -84,7 +99,7 @@
     }
     pre.log {
       background: #020617; color: #94a3b8; font-size: 11px; padding: 10px;
-      border-radius: 8px; max-height: 170px; overflow: auto; margin: 0;
+      border-radius: 8px; max-height: 150px; overflow: auto; margin: 0;
     }
     .impact-box {
       background: linear-gradient(135deg, #064e3b44, #1e3a8a44);
@@ -92,17 +107,24 @@
       font-size: 12px; line-height: 1.6;
     }
     .impact-box strong { color: #6ee7b7; }
-    @media (max-width: 960px) {
+    .defect-list {
+      font-size: 11.5px; color: #fca5a5; margin-top: 8px; line-height: 1.5;
+    }
+    .conv-box {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px;
+    }
+    @media (max-width: 1024px) {
       main { grid-template-columns: 1fr; }
       .kpis { grid-template-columns: repeat(2, 1fr); }
+      .conv-box { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>2D Irregular Garment Nesting Engine — IT Hackathon 2026</h1>
-      <div class="sub">Native C++20 Offline Solver · 180° Self-Pairing + Periodic Cylindrical Tiling + Windowed GLS + Umeyama 2D Checker</div>
+      <h1>2D Garment Co-Nesting Engine V6 — IT Hackathon 2026</h1>
+      <div class="sub">Multi-Thread C++20 · 0°/180° Self-Stacking + Pocket Clusters + Periodic k=1..3 + 3D Nelder-Mead GLS + ML Meta-Router + Defect Avoidance</div>
     </div>
     <div id="verifyBadge" class="badge">Sẵn sàng kiểm chứng</div>
   </header>
@@ -110,7 +132,7 @@
   <main>
     <aside>
       <div class="card">
-        <h2>1. Dữ liệu đầu vào</h2>
+        <h2>1. Dữ liệu &amp; Cấu hình Bộ giải V6</h2>
         <label for="sampleSelect">Chọn bộ dữ liệu mẫu</label>
         <select id="sampleSelect"></select>
         <label for="fileInput">Hoặc nạp file JSON đề bài</label>
@@ -118,23 +140,45 @@
         <div class="row">
           <div>
             <label for="timeLimit">Thời gian (giây)</label>
-            <input id="timeLimit" type="number" value="12" min="2" max="112" step="1" />
+            <input id="timeLimit" type="number" value="15" min="2" max="115" step="1" />
           </div>
           <div>
-            <label for="modeSelect">Chế độ thuật toán</label>
-            <select id="modeSelect">
-              <option value="auto">Auto (Flat + Mặt trụ + GLS)</option>
-              <option value="flat">Flat + GLS only</option>
-              <option value="periodic">Periodic Mặt trụ only</option>
-            </select>
+            <label for="threadsInput">Số luồng CPU</label>
+            <input id="threadsInput" type="number" value="4" min="1" max="8" step="1" />
           </div>
         </div>
-        <button id="solveBtn" class="primary">▶ Chạy Bộ Giải C++20</button>
+        <label for="modeSelect">Chế độ thuật toán</label>
+        <select id="modeSelect">
+          <option value="auto">V6 Auto (ML Router + Multi-Thread Portfolio)</option>
+          <option value="baseline">Baseline (BLF 4 góc rời rạc 0/90/180/270°)</option>
+          <option value="flat">Flat + Pocket + 3D Nelder-Mead GLS</option>
+          <option value="periodic">Periodic Mặt trụ k=1..3 only</option>
+        </select>
+
+        <div class="preset-row">
+          <button id="presetQuoteBtn" class="secondary" title="Ước tính định mức báo giá nhanh">⚡ Báo giá nhanh (5s)</button>
+          <button id="presetProdBtn" class="secondary" title="Ép sơ đồ cắt sản xuất tối đa">🏭 Sản xuất sâu (30s)</button>
+        </div>
+
+        <button id="solveBtn" class="primary">▶ Chạy Bộ Giải C++20 V6</button>
         <button id="downloadBtn" class="secondary" disabled>⬇ Tải JSON Kết Quả (%.10f)</button>
       </div>
 
       <div class="card">
-        <h2>2. Quy đổi giá trị cho xưởng PPJ Group</h2>
+        <h2>2. Tương tác xưởng cắt: Né vùng lỗi vải (Điều 10.3)</h2>
+        <div style="font-size:12px; color:#cbd5e1; line-height:1.5; margin-bottom:8px;">
+          Cho phép kỹ thuật viên khoanh vùng vải rách / loang màu trực tiếp lên tấm vải. Lõi CDE sẽ né tuyệt đối các vùng lỗi này với khe an toàn ≥ 1 mm.
+        </div>
+        <div class="row">
+          <button id="drawDefectBtn" class="warn-btn">✎ Vẽ lỗi trên vải</button>
+          <button id="addSampleDefectBtn" class="secondary" style="margin:0;">+ Lỗi mẫu 450×350</button>
+        </div>
+        <button id="clearDefectsBtn" class="secondary">✕ Xóa tất cả vùng lỗi</button>
+        <div id="defectList" class="defect-list">Chưa có vùng lỗi vải nào (chế độ chuẩn đề thi).</div>
+      </div>
+
+      <div class="card">
+        <h2>3. Quy đổi giá trị cho xưởng PPJ Group</h2>
         <div class="row">
           <div>
             <label for="fabricPrice">Giá vải (VND / m²)</label>
@@ -145,18 +189,19 @@
             <input id="sheetsPerDay" type="number" value="60" step="10" />
           </div>
         </div>
-        <label for="baselineUtil">Hiệu suất baseline thủ công (%)</label>
-        <input id="baselineUtil" type="number" value="68" min="30" max="90" step="1" />
+        <label for="baselineUtil">Hiệu suất baseline (BLF 4 góc / thủ công, %)</label>
+        <input id="baselineUtil" type="number" value="65" min="30" max="90" step="1" />
         <div id="impactBox" class="impact-box">
-          Chạy bộ giải để tính lượng vải &amp; chi phí tiết kiệm cho dây chuyền may công nghiệp.
+          Chạy bộ giải để tính lượng vải &amp; chi phí tiết kiệm cho dây chuyền may.
         </div>
       </div>
 
       <div class="card">
-        <h2>3. Minh bạch thuật toán &amp; AI</h2>
-        <div style="font-size:12px; color:#cbd5e1; line-height:1.55;">
-          • <strong>100% Offline C++20</strong>, không dùng mô hình AI/LLM hay mạng nơ-ron trong quá trình giải.<br/>
-          • <strong>Đảm bảo toán học:</strong> Hình học chính xác Shewchuk <code>orient2d</code>, khớp cứng Umeyama 2D ($\le 10^{-6}\text{ mm}$), khe cắt $g \ge 1.002\text{ mm}$, kiểm tra chéo độc lập trước khi xuất file.
+        <h2>4. Minh bạch AI &amp; Bảo chứng hình học (Điều 10)</h2>
+        <div style="font-size:11.5px; color:#cbd5e1; line-height:1.55;">
+          • <strong>100% Offline C++20</strong> — không gửi dữ liệu ra API ngoài (Điều 10.4).<br/>
+          • <strong>Learning-Guided Meta-Router:</strong> mô hình ML nhẹ (&lt;0.5 ms CPU) chỉ định tuyến chiến lược &amp; phân bổ luồng, <strong>không</strong> dùng DL xuất tọa độ.<br/>
+          • <strong>Zero-Violation Gate:</strong> kiểm định độc lập Umeyama 2D (ε ≤ 10⁻⁶ mm), khe cắt ≥ 1 mm, và hỗ trợ kỹ thuật viên can thiệp trực tiếp vùng lỗi vải.
         </div>
       </div>
     </aside>
@@ -166,8 +211,8 @@
         <div class="kpi"><div class="lbl">Số bộ hoàn chỉnh (n)</div><div class="val" id="kpiN">—</div><div class="sub" id="kpiPieces">0 mảnh</div></div>
         <div class="kpi"><div class="lbl">Hiệu suất sử dụng vải</div><div class="val" id="kpiUtil">—</div><div class="sub" id="kpiStrat">Chưa chạy</div></div>
         <div class="kpi"><div class="lbl">Diện tích dư (WA)</div><div class="val" id="kpiWA">—</div><div class="sub">mm²</div></div>
-        <div class="kpi"><div class="lbl">Khe cắt nhỏ nhất</div><div class="val" id="kpiGap">—</div><div class="sub">Yêu cầu ≥ 1.000 mm</div></div>
-        <div class="kpi"><div class="lbl">Thời gian &amp; Sai số khớp</div><div class="val" id="kpiTime">—</div><div class="sub" id="kpiFit">Umeyama err: —</div></div>
+        <div class="kpi"><div class="lbl">Khe cắt nhỏ nhất</div><div class="val" id="kpiGap">—</div><div class="sub" id="kpiGapPair">Yêu cầu ≥ 1.000 mm</div></div>
+        <div class="kpi"><div class="lbl">Thời gian &amp; Router</div><div class="val" id="kpiTime">—</div><div class="sub" id="kpiFit">Umeyama err: —</div></div>
       </div>
 
       <div class="card" style="padding:12px;">
@@ -176,10 +221,11 @@
             <strong id="canvasTitle" style="font-size:13px;">Sơ đồ cắt vải [0, L] × [0, W]</strong>
           </div>
           <div class="group">
-            <label style="margin:0; font-size:12px;">Tô màu theo:</label>
+            <button id="zoomMinGapBtn" class="inspect-btn" disabled>🔍 Soi điểm khe hẹp nhất</button>
+            <label style="margin:0; font-size:12px;">Màu:</label>
             <select id="colorMode" style="width:auto; padding:5px 8px; font-size:12px;">
-              <option value="piece">Loại chi tiết (piece_id)</option>
-              <option value="set">Bộ quần áo (set_id)</option>
+              <option value="piece">Loại chi tiết</option>
+              <option value="set">Bộ quần áo</option>
             </select>
             <button id="zoomInBtn">+</button>
             <button id="zoomOutBtn">−</button>
@@ -191,9 +237,15 @@
         </div>
       </div>
 
-      <div class="card">
-        <h2>Log thời gian thực từ Binary C++20</h2>
-        <pre id="solverLog" class="log">Chờ lệnh chạy...</pre>
+      <div class="conv-box">
+        <div class="card" style="margin:0;">
+          <h2>Đường cong hội tụ Anytime (Util % theo thời gian)</h2>
+          <svg id="convSvg" width="100%" height="140" style="background:#020617; border-radius:8px;"></svg>
+        </div>
+        <div class="card" style="margin:0;">
+          <h2>Log thời gian thực từ Binary C++20 V6</h2>
+          <pre id="solverLog" class="log">Chờ lệnh chạy...</pre>
+        </div>
       </div>
     </section>
   </main>
@@ -210,12 +262,19 @@
     let currentProblem = null;
     let currentProblemName = "custom";
     let currentResult = null;
+    let defects = []; // [{id, vertices: [[x0,y0],[x1,y0],[x1,y1],[x0,y1]]}]
+    let drawingMode = false;
+    let dragStart = null;
+    let draftRect = null;
     let zoom = 1.0;
 
     const sampleSelect = document.getElementById("sampleSelect");
     const fileInput = document.getElementById("fileInput");
     const solveBtn = document.getElementById("solveBtn");
     const downloadBtn = document.getElementById("downloadBtn");
+    const drawDefectBtn = document.getElementById("drawDefectBtn");
+    const zoomMinGapBtn = document.getElementById("zoomMinGapBtn");
+    const canvasWrap = document.getElementById("canvasWrap");
     const tooltip = document.getElementById("tooltip");
 
     async function loadSamples() {
@@ -237,8 +296,10 @@
       const res = await fetch(`/api/sample/${id}`);
       currentProblem = await res.json();
       currentProblemName = id;
+      currentResult = null;
       document.getElementById("canvasTitle").textContent =
         `${id} — Khổ vải ${currentProblem.L} × ${currentProblem.W} mm (${currentProblem.pieces.length} loại chi tiết)`;
+      renderSVG();
     }
 
     sampleSelect.addEventListener("change", () => fetchSample(sampleSelect.value));
@@ -247,15 +308,58 @@
       if (!f) return;
       currentProblem = JSON.parse(await f.text());
       currentProblemName = f.name.replace(/\.json$/i, "");
+      currentResult = null;
       document.getElementById("canvasTitle").textContent =
         `${currentProblemName} — Khổ vải ${currentProblem.L} × ${currentProblem.W} mm (${currentProblem.pieces.length} loại)`;
+      renderSVG();
+    });
+
+    function updateDefectList() {
+      const el = document.getElementById("defectList");
+      if (defects.length === 0) {
+        el.textContent = "Chưa có vùng lỗi vải nào (chế độ chuẩn đề thi).";
+        el.style.color = "#9ca3af";
+      } else {
+        el.style.color = "#fca5a5";
+        el.innerHTML = defects.map((d, i) => {
+          const xs = d.vertices.map(v => v[0]), ys = d.vertices.map(v => v[1]);
+          const w = Math.round(Math.max(...xs) - Math.min(...xs));
+          const h = Math.round(Math.max(...ys) - Math.min(...ys));
+          return `• <strong>${d.id}</strong>: [${Math.round(Math.min(...xs))}, ${Math.round(Math.min(...ys))}] kích thước ${w}×${h} mm`;
+        }).join("<br/>");
+      }
+    }
+
+    drawDefectBtn.addEventListener("click", () => {
+      drawingMode = !drawingMode;
+      drawDefectBtn.classList.toggle("active", drawingMode);
+      canvasWrap.classList.toggle("drawing", drawingMode);
+      drawDefectBtn.textContent = drawingMode ? "✓ Đang vẽ lỗi (kéo chuột)" : "✎ Vẽ lỗi trên vải";
+    });
+
+    document.getElementById("addSampleDefectBtn").addEventListener("click", () => {
+      if (!currentProblem) return;
+      const cx = Math.min(currentProblem.L - 600, 1400 + defects.length * 1300);
+      const cy = 420;
+      defects.push({
+        id: `defect_${defects.length + 1}`,
+        vertices: [[cx, cy], [cx + 450, cy], [cx + 450, cy + 350], [cx, cy + 350]]
+      });
+      updateDefectList();
+      renderSVG();
+    });
+
+    document.getElementById("clearDefectsBtn").addEventListener("click", () => {
+      defects = [];
+      updateDefectList();
+      renderSVG();
     });
 
     function updateImpact() {
       const box = document.getElementById("impactBox");
       if (!currentResult || !currentProblem) return;
       const util = currentResult.check.util_pct || 0;
-      const base = parseFloat(document.getElementById("baselineUtil").value) || 68;
+      const base = parseFloat(document.getElementById("baselineUtil").value) || 65;
       const price = parseFloat(document.getElementById("fabricPrice").value) || 85000;
       const sheets = parseFloat(document.getElementById("sheetsPerDay").value) || 60;
       const sheetM2 = (currentProblem.L * currentProblem.W) / 1e6;
@@ -276,21 +380,105 @@
       document.getElementById(id).addEventListener("input", updateImpact);
     });
 
+    function getSvgMetrics() {
+      const L = currentProblem ? currentProblem.L : 6000;
+      const W = currentProblem ? currentProblem.W : 1500;
+      const baseW = 1080 * zoom;
+      const scale = baseW / Math.max(L, 1);
+      const pad = 20;
+      return { L, W, scale, pad, svgW: L * scale + 2 * pad, svgH: W * scale + 2 * pad };
+    }
+
+    function clientToWorld(e) {
+      const svg = document.getElementById("markerSvg");
+      const rect = svg.getBoundingClientRect();
+      const { L, W, scale, pad } = getSvgMetrics();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const wx = Math.max(0, Math.min(L, (sx - pad) / scale));
+      const wy = Math.max(0, Math.min(W, W - (sy - pad) / scale));
+      return [wx, wy];
+    }
+
+    const markerSvg = document.getElementById("markerSvg");
+    markerSvg.addEventListener("mousedown", (e) => {
+      if (!drawingMode || !currentProblem) return;
+      dragStart = clientToWorld(e);
+      draftRect = [dragStart[0], dragStart[1], dragStart[0], dragStart[1]];
+    });
+    markerSvg.addEventListener("mousemove", (e) => {
+      if (!drawingMode || !dragStart) return;
+      const cur = clientToWorld(e);
+      draftRect = [
+        Math.min(dragStart[0], cur[0]), Math.min(dragStart[1], cur[1]),
+        Math.max(dragStart[0], cur[0]), Math.max(dragStart[1], cur[1])
+      ];
+      renderSVG();
+    });
+    window.addEventListener("mouseup", () => {
+      if (!drawingMode || !dragStart || !draftRect) return;
+      const [x0, y0, x1, y1] = draftRect;
+      if (x1 - x0 >= 40 && y1 - y0 >= 40) {
+        defects.push({
+          id: `defect_${defects.length + 1}`,
+          vertices: [
+            [Math.round(x0), Math.round(y0)],
+            [Math.round(x1), Math.round(y0)],
+            [Math.round(x1), Math.round(y1)],
+            [Math.round(x0), Math.round(y1)]
+          ]
+        });
+        updateDefectList();
+      }
+      dragStart = null;
+      draftRect = null;
+      renderSVG();
+    });
+
+    function renderConvergence(pts, totalT) {
+      const svg = document.getElementById("convSvg");
+      const W = 520, H = 140, padL = 42, padR = 16, padT = 16, padB = 24;
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      if (!pts || pts.length === 0) {
+        svg.innerHTML = `<text x="50%" y="52%" fill="#64748b" font-size="12" text-anchor="middle">Chạy bộ giải để xem đường cong hội tụ Anytime</text>`;
+        return;
+      }
+      const maxT = Math.max(totalT || 1.0, pts[pts.length - 1].t, 0.5);
+      const minU = Math.max(0, Math.min(...pts.map(p => p.util)) - 5);
+      const maxU = Math.min(100, Math.max(...pts.map(p => p.util)) + 3);
+      const sx = t => padL + (t / maxT) * (W - padL - padR);
+      const sy = u => padT + (1 - (u - minU) / Math.max(1, maxU - minU)) * (H - padT - padB);
+
+      let path = "";
+      for (let i = 0; i < pts.length; i++) {
+        const x = sx(pts[i].t), y = sy(pts[i].util);
+        if (i === 0) path += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
+        else path += ` L ${x.toFixed(1)} ${sy(pts[i - 1].util).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+      }
+      path += ` L ${sx(maxT).toFixed(1)} ${sy(pts[pts.length - 1].util).toFixed(1)}`;
+
+      let html = `<line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#334155"/>`;
+      html += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#334155"/>`;
+      html += `<text x="${padL - 5}" y="${padT + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${maxU.toFixed(0)}%</text>`;
+      html += `<text x="${padL - 5}" y="${H - padB}" fill="#94a3b8" font-size="10" text-anchor="end">${minU.toFixed(0)}%</text>`;
+      html += `<text x="${W - padR}" y="${H - 6}" fill="#94a3b8" font-size="10" text-anchor="end">${maxT.toFixed(1)}s</text>`;
+      html += `<path d="${path}" fill="none" stroke="#10b981" stroke-width="2.2"/>`;
+      for (const p of pts) {
+        html += `<circle cx="${sx(p.t).toFixed(1)}" cy="${sy(p.util).toFixed(1)}" r="3.5" fill="#34d399"><title>t=${p.t}s · n=${p.n} · ${p.util}% (${p.src})</title></circle>`;
+      }
+      svg.innerHTML = html;
+    }
+
     function renderSVG() {
       const svg = document.getElementById("markerSvg");
-      if (!currentProblem || !currentResult) return;
-      const L = currentProblem.L, W = currentProblem.W;
+      if (!currentProblem) return;
+      const { L, W, scale, pad, svgW, svgH } = getSvgMetrics();
       const typeIdx = {}, typeRad = {};
       currentProblem.pieces.forEach((p, idx) => {
         typeIdx[p.id] = idx;
         if ("radius" in p) typeRad[p.id] = p.radius;
       });
 
-      const baseW = 1080 * zoom;
-      const scale = baseW / Math.max(L, 1);
-      const pad = 20;
-      const svgW = L * scale + 2 * pad;
-      const svgH = W * scale + 2 * pad;
       svg.setAttribute("width", svgW);
       svg.setAttribute("height", svgH);
       svg.setAttribute("viewBox", `0 0 ${svgW} ${svgH}`);
@@ -299,19 +487,60 @@
       const tx = x => pad + x * scale;
       const ty = y => pad + (W - y) * scale;
 
-      let html = `<rect x="${pad}" y="${pad}" width="${L*scale}" height="${W*scale}" fill="#1e293b" stroke="#94a3b8" stroke-width="2"/>`;
-      for (const pl of currentResult.solution.placements) {
-        const idx = colorMode === "set" ? (pl.set_id - 1) : (typeIdx[pl.piece_id] || 0);
-        const col = PALETTE[idx % PALETTE.length];
-        const info = `set_id=${pl.set_id} | ${pl.piece_id}` + (pl.center ? ` (circle r=${typeRad[pl.piece_id]})` : ` (${pl.vertices.length}v)`);
-        if (pl.center) {
-          const r = (typeRad[pl.piece_id] || 10) * scale;
-          html += `<circle class="piece" data-info="${info}" cx="${tx(pl.center[0]).toFixed(2)}" cy="${ty(pl.center[1]).toFixed(2)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="0.74" stroke="#f8fafc" stroke-width="0.6"/>`;
-        } else {
-          const pts = pl.vertices.map(v => `${tx(v[0]).toFixed(2)},${ty(v[1]).toFixed(2)}`).join(" ");
-          html += `<polygon class="piece" data-info="${info}" points="${pts}" fill="${col}" fill-opacity="0.74" stroke="#f8fafc" stroke-width="0.6"/>`;
-        }
+      let html = `<defs>
+        <pattern id="defectHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="8" stroke="#ef4444" stroke-width="2" stroke-opacity="0.7"/>
+        </pattern>
+      </defs>`;
+      html += `<rect x="${pad}" y="${pad}" width="${L * scale}" height="${W * scale}" fill="#1e293b" stroke="#94a3b8" stroke-width="2"/>`;
+
+      const witness = currentResult && currentResult.check ? currentResult.check.min_gap_witness : null;
+
+      if (currentResult && currentResult.solution) {
+        currentResult.solution.placements.forEach((pl, pIdx) => {
+          const idx = colorMode === "set" ? (pl.set_id - 1) : (typeIdx[pl.piece_id] || 0);
+          const col = PALETTE[idx % PALETTE.length];
+          const isWitness = witness && (pIdx === witness.idx_a || pIdx === witness.idx_b);
+          const strokeCol = isWitness ? "#fde047" : "#f8fafc";
+          const strokeW = isWitness ? 1.8 : 0.6;
+          const info = `#${pIdx} | set_id=${pl.set_id} | ${pl.piece_id}` +
+            (pl.center ? ` (circle r=${typeRad[pl.piece_id]})` : ` (${pl.vertices.length}v)`) +
+            (isWitness ? " ⚠ MIN-GAP PAIR" : "");
+          if (pl.center) {
+            const r = (typeRad[pl.piece_id] || 10) * scale;
+            html += `<circle class="piece" data-info="${info}" cx="${tx(pl.center[0]).toFixed(2)}" cy="${ty(pl.center[1]).toFixed(2)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="0.76" stroke="${strokeCol}" stroke-width="${strokeW}"/>`;
+          } else {
+            const pts = pl.vertices.map(v => `${tx(v[0]).toFixed(2)},${ty(v[1]).toFixed(2)}`).join(" ");
+            html += `<polygon class="piece" data-info="${info}" points="${pts}" fill="${col}" fill-opacity="0.76" stroke="${strokeCol}" stroke-width="${strokeW}"/>`;
+          }
+        });
       }
+
+      // Draw fabric defect zones (obstacles)
+      for (const ob of defects) {
+        const pts = ob.vertices.map(v => `${tx(v[0]).toFixed(2)},${ty(v[1]).toFixed(2)}`).join(" ");
+        const cx = ob.vertices.reduce((s, v) => s + v[0], 0) / ob.vertices.length;
+        const cy = ob.vertices.reduce((s, v) => s + v[1], 0) / ob.vertices.length;
+        html += `<polygon points="${pts}" fill="url(#defectHatch)" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,3"/>`;
+        html += `<text x="${tx(cx).toFixed(1)}" y="${ty(cy).toFixed(1)}" fill="#fecaca" font-size="11" font-weight="700" text-anchor="middle">${ob.id} (LỖI VẢI)</text>`;
+      }
+
+      if (draftRect) {
+        const [x0, y0, x1, y1] = draftRect;
+        html += `<rect x="${tx(x0)}" y="${ty(y1)}" width="${(x1 - x0) * scale}" height="${(y1 - y0) * scale}" fill="#ef444433" stroke="#ef4444" stroke-width="2" stroke-dasharray="4,2"/>`;
+      }
+
+      // Draw exact Min-Gap Risk Inspector witness reticle!
+      if (witness) {
+        const ax = tx(witness.pt_a[0]), ay = ty(witness.pt_a[1]);
+        const bx = tx(witness.pt_b[0]), by = ty(witness.pt_b[1]);
+        const mx = 0.5 * (ax + bx), my = 0.5 * (ay + by);
+        html += `<circle cx="${mx.toFixed(2)}" cy="${my.toFixed(2)}" r="${Math.max(14, 18 * Math.sqrt(zoom)).toFixed(1)}" fill="none" stroke="#facc15" stroke-width="2.2" stroke-dasharray="4,3"/>`;
+        html += `<line x1="${ax.toFixed(2)}" y1="${ay.toFixed(2)}" x2="${bx.toFixed(2)}" y2="${by.toFixed(2)}" stroke="#ef4444" stroke-width="2.5"/>`;
+        html += `<circle cx="${ax.toFixed(2)}" cy="${ay.toFixed(2)}" r="3.2" fill="#facc15"/>`;
+        html += `<circle cx="${bx.toFixed(2)}" cy="${by.toFixed(2)}" r="3.2" fill="#facc15"/>`;
+      }
+
       svg.innerHTML = html;
 
       svg.querySelectorAll(".piece").forEach(el => {
@@ -326,23 +555,37 @@
     }
 
     document.getElementById("colorMode").addEventListener("change", renderSVG);
-    document.getElementById("zoomInBtn").addEventListener("click", () => { zoom = Math.min(4, zoom * 1.25); renderSVG(); });
-    document.getElementById("zoomOutBtn").addEventListener("click", () => { zoom = Math.max(0.5, zoom / 1.25); renderSVG(); });
+    document.getElementById("zoomInBtn").addEventListener("click", () => { zoom = Math.min(6, zoom * 1.3); renderSVG(); });
+    document.getElementById("zoomOutBtn").addEventListener("click", () => { zoom = Math.max(0.5, zoom / 1.3); renderSVG(); });
     document.getElementById("zoomResetBtn").addEventListener("click", () => { zoom = 1.0; renderSVG(); });
 
-    solveBtn.addEventListener("click", async () => {
+    zoomMinGapBtn.addEventListener("click", () => {
+      if (!currentResult || !currentResult.check || !currentResult.check.min_gap_witness) return;
+      const w = currentResult.check.min_gap_witness;
+      zoom = 4.0;
+      renderSVG();
+      const { W, scale, pad } = getSvgMetrics();
+      const mx = pad + 0.5 * (w.pt_a[0] + w.pt_b[0]) * scale;
+      const my = pad + (W - 0.5 * (w.pt_a[1] + w.pt_b[1])) * scale;
+      canvasWrap.scrollLeft = Math.max(0, mx - canvasWrap.clientWidth / 2);
+      canvasWrap.scrollTop = Math.max(0, my - canvasWrap.clientHeight / 2);
+    });
+
+    async function runSolve() {
       if (!currentProblem) return;
       solveBtn.disabled = true;
-      solveBtn.textContent = "⏳ Đang tối ưu bằng C++20...";
-      document.getElementById("solverLog").textContent = "Đang chạy binary ./build/solver và kiểm chứng ./build/check_cli ...";
+      solveBtn.textContent = "⏳ Đang tối ưu bằng C++20 V6...";
+      document.getElementById("solverLog").textContent = "Đang chạy binary ./build/solver (multi-thread) và kiểm chứng độc lập ./build/check_cli ...";
       try {
         const res = await fetch("/api/solve", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             problem: currentProblem,
-            time_limit: parseFloat(document.getElementById("timeLimit").value) || 12,
-            mode: document.getElementById("modeSelect").value
+            time_limit: parseFloat(document.getElementById("timeLimit").value) || 15,
+            mode: document.getElementById("modeSelect").value,
+            threads: parseInt(document.getElementById("threadsInput").value, 10) || 4,
+            obstacles: defects
           })
         });
         const data = await res.json();
@@ -353,28 +596,45 @@
         const badge = document.getElementById("verifyBadge");
         badge.className = "badge " + (chk.valid && chk.errors === 0 ? "ok" : "err");
         badge.textContent = chk.valid && chk.errors === 0
-          ? `✓ HỢP LỆ (0 lỗi · Umeyama Checker)`
+          ? `✓ HỢP LỆ (0 lỗi · Umeyama Checker${defects.length ? ` · Né ${defects.length} lỗi vải` : ""})`
           : `✗ KHÔNG HỢP LỆ (${chk.errors} lỗi)`;
 
         document.getElementById("kpiN").textContent = chk.n;
         document.getElementById("kpiPieces").textContent = `${data.solution.placements.length} mảnh`;
         document.getElementById("kpiUtil").textContent = `${chk.util_pct.toFixed(2)}%`;
-        document.getElementById("kpiStrat").textContent = `Chiến lược: ${data.winning_strategy}`;
+        document.getElementById("kpiStrat").textContent = `Thắng: ${data.winning_strategy}`;
         document.getElementById("kpiWA").textContent = Math.round(chk.WA).toLocaleString("vi-VN");
         document.getElementById("kpiGap").textContent = chk.min_gap > 0 ? `${chk.min_gap.toFixed(4)} mm` : "—";
+        document.getElementById("kpiGapPair").textContent = chk.min_gap_witness
+          ? `Cặp #${chk.min_gap_witness.idx_a} ↔ #${chk.min_gap_witness.idx_b}`
+          : "Yêu cầu ≥ 1.000 mm";
         document.getElementById("kpiTime").textContent = `${data.runtime_s.toFixed(2)}s`;
-        document.getElementById("kpiFit").textContent = `Umeyama err: ${chk.max_fit_err.toExponential(1)}`;
+        document.getElementById("kpiFit").textContent = `Router: ${data.router_tag} · Err ${chk.max_fit_err.toExponential(1)}`;
         document.getElementById("solverLog").textContent = data.log || "Hoàn tất.";
         downloadBtn.disabled = false;
+        zoomMinGapBtn.disabled = !(chk.min_gap_witness);
 
         renderSVG();
+        renderConvergence(data.convergence, data.runtime_s);
         updateImpact();
       } catch (err) {
         document.getElementById("solverLog").textContent = "Lỗi: " + err.message;
       } finally {
         solveBtn.disabled = false;
-        solveBtn.textContent = "▶ Chạy Bộ Giải C++20";
+        solveBtn.textContent = "▶ Chạy Bộ Giải C++20 V6";
       }
+    }
+
+    solveBtn.addEventListener("click", runSolve);
+    document.getElementById("presetQuoteBtn").addEventListener("click", () => {
+      document.getElementById("timeLimit").value = 5;
+      document.getElementById("modeSelect").value = "auto";
+      runSolve();
+    });
+    document.getElementById("presetProdBtn").addEventListener("click", () => {
+      document.getElementById("timeLimit").value = 30;
+      document.getElementById("modeSelect").value = "auto";
+      runSolve();
     });
 
     downloadBtn.addEventListener("click", () => {
@@ -386,6 +646,7 @@
       a.click();
     });
 
+    renderConvergence([], 0);
     loadSamples();
   </script>
 </body>

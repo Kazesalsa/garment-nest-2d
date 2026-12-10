@@ -41,6 +41,10 @@ struct CheckResult {
     double WA = 0.0;
     double utilization = 0.0;
     double min_gap_observed = std::numeric_limits<double>::infinity();
+    int min_gap_idx_a = -1;
+    int min_gap_idx_b = -1;
+    Pt min_gap_pt_a{0.0, 0.0};
+    Pt min_gap_pt_b{0.0, 0.0};
     double max_fit_err = 0.0;
     std::vector<std::string> errors;
 };
@@ -59,29 +63,52 @@ struct FittedItem {
     AABB aabb;
 };
 
-inline double circle_polygon_dist(Pt c, double r, const std::vector<Pt>& poly) {
-    if (point_in_polygon(c, poly) != 0) return 0.0;
+inline double circle_polygon_dist(
+    Pt c, double r, const std::vector<Pt>& poly,
+    Pt* out_pc = nullptr, Pt* out_pp = nullptr) {
+    if (point_in_polygon(c, poly) != 0) {
+        if (out_pc) *out_pc = c;
+        if (out_pp) *out_pp = c;
+        return 0.0;
+    }
     double best_d2 = std::numeric_limits<double>::infinity();
+    Pt best_q = poly.empty() ? c : poly[0];
     const size_t n = poly.size();
     for (size_t i = 0; i < n; ++i) {
         size_t j = (i + 1 == n) ? 0 : (i + 1);
-        double d2 = point_segment_dist2(c, poly[i], poly[j]);
-        if (d2 < best_d2) best_d2 = d2;
+        Pt q;
+        double d2 = point_segment_dist2(c, poly[i], poly[j], &q);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_q = q;
+        }
     }
-    double d = std::sqrt(best_d2) - r;
+    double cd = std::sqrt(best_d2);
+    double d = cd - r;
+    if (out_pp) *out_pp = best_q;
+    if (out_pc) {
+        if (cd > 1e-12) {
+            double frac = std::min(1.0, r / cd);
+            *out_pc = {c.x + (best_q.x - c.x) * frac, c.y + (best_q.y - c.y) * frac};
+        } else {
+            *out_pc = c;
+        }
+    }
     return (d > 0.0) ? d : 0.0;
 }
 
 inline double polygon_polygon_dist(
     const std::vector<Pt>& A, Pt poiA,
     const std::vector<Pt>& B, Pt poiB,
-    double stop_if_below) {
+    double stop_if_below,
+    Pt* out_pa = nullptr, Pt* out_pb = nullptr) {
     const size_t na = A.size();
     const size_t nb = B.size();
     const double stop2 = (stop_if_below > 0.0) ? (stop_if_below * stop_if_below) : 0.0;
 
     // 1. Check all edge pairs (fast per-edge AABB prefilter + exact segment_segment_dist2)
     double best_d2 = std::numeric_limits<double>::infinity();
+    Pt best_pa = poiA, best_pb = poiB;
     for (size_t i = 0; i < na; ++i) {
         Pt a0 = A[i];
         Pt a1 = A[(i + 1 == na) ? 0 : (i + 1)];
@@ -102,32 +129,65 @@ inline double polygon_polygon_dist(
 
             if (dx * dx + dy * dy >= best_d2) continue;
 
-            double d2 = segment_segment_dist2(a0, a1, b0, b1);
-            if (d2 == 0.0) return 0.0;
-            if (d2 < best_d2) best_d2 = d2;
+            Pt pa, pb;
+            double d2 = segment_segment_dist2(a0, a1, b0, b1, &pa, &pb);
+            if (d2 == 0.0) {
+                if (out_pa) *out_pa = pa;
+                if (out_pb) *out_pb = pb;
+                return 0.0;
+            }
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_pa = pa;
+                best_pb = pb;
+            }
         }
     }
 
     // 2. If edges do not intersect, check complete inclusion using deepest interior PoI (E4)
-    if (point_in_polygon(poiA, B) != 0) return 0.0;
-    if (point_in_polygon(poiB, A) != 0) return 0.0;
+    if (point_in_polygon(poiA, B) != 0) {
+        if (out_pa) *out_pa = poiA;
+        if (out_pb) *out_pb = poiA;
+        return 0.0;
+    }
+    if (point_in_polygon(poiB, A) != 0) {
+        if (out_pa) *out_pa = poiB;
+        if (out_pb) *out_pb = poiB;
+        return 0.0;
+    }
 
     (void)stop2;
+    if (out_pa) *out_pa = best_pa;
+    if (out_pb) *out_pb = best_pb;
     return std::sqrt(best_d2);
 }
 
-inline double exact_item_pair_dist(const FittedItem& a, const FittedItem& b, double gap_thresh) {
+inline double exact_item_pair_dist(
+    const FittedItem& a, const FittedItem& b, double gap_thresh,
+    Pt* out_pa = nullptr, Pt* out_pb = nullptr) {
     if (a.is_circle && b.is_circle) {
-        double d = dist(a.center, b.center) - (a.radius + b.radius);
+        double cd = dist(a.center, b.center);
+        double d = cd - (a.radius + b.radius);
+        if (out_pa && out_pb) {
+            if (cd > 1e-12) {
+                double ux = (b.center.x - a.center.x) / cd;
+                double uy = (b.center.y - a.center.y) / cd;
+                *out_pa = {a.center.x + ux * a.radius, a.center.y + uy * a.radius};
+                *out_pb = {b.center.x - ux * b.radius, b.center.y - uy * b.radius};
+            } else {
+                *out_pa = a.center;
+                *out_pb = b.center;
+            }
+        }
         return (d > 0.0) ? d : 0.0;
     }
     if (a.is_circle && !b.is_circle) {
-        return circle_polygon_dist(a.center, a.radius, b.verts);
+        return circle_polygon_dist(a.center, a.radius, b.verts, out_pa, out_pb);
     }
     if (!a.is_circle && b.is_circle) {
-        return circle_polygon_dist(b.center, b.radius, a.verts);
+        return circle_polygon_dist(b.center, b.radius, a.verts, out_pb, out_pa);
     }
-    return polygon_polygon_dist(a.verts, a.poi, b.verts, b.poi, gap_thresh);
+    return polygon_polygon_dist(a.verts, a.poi, b.verts, b.poi, gap_thresh, out_pa, out_pb);
 }
 
 } // namespace checker_detail
@@ -318,8 +378,15 @@ inline CheckResult verify_solution(
                     if (!items[i].aabb.overlaps_margin(items[j].aabb, req_gap + 1e-6)) {
                         continue;
                     }
-                    double d = checker_detail::exact_item_pair_dist(items[i], items[j], req_gap);
-                    if (d < res.min_gap_observed) res.min_gap_observed = d;
+                    Pt wpa{0.0, 0.0}, wpb{0.0, 0.0};
+                    double d = checker_detail::exact_item_pair_dist(items[i], items[j], req_gap, &wpa, &wpb);
+                    if (d < res.min_gap_observed) {
+                        res.min_gap_observed = d;
+                        res.min_gap_idx_a = items[i].orig_index;
+                        res.min_gap_idx_b = items[j].orig_index;
+                        res.min_gap_pt_a = wpa;
+                        res.min_gap_pt_b = wpb;
+                    }
                     if (d < req_gap) {
                         any_error = true;
                         std::ostringstream oss;
@@ -331,6 +398,33 @@ inline CheckResult verify_solution(
                             << " < " << req_gap;
                         add_err(oss.str());
                     }
+                }
+            }
+        }
+    }
+
+    // 4. Optional fabric defect zone clearance check (only active if prob.obstacles is non-empty)
+    if (!prob.obstacles.empty()) {
+        for (size_t oi = 0; oi < prob.obstacles.size(); ++oi) {
+            const auto& ob = prob.obstacles[oi];
+            if (ob.vertices.size() < 3) continue;
+            checker_detail::FittedItem obs_fi;
+            obs_fi.is_circle = false;
+            obs_fi.verts = ob.vertices;
+            if (polygon_signed_area(obs_fi.verts) < 0.0) {
+                std::reverse(obs_fi.verts.begin(), obs_fi.verts.end());
+            }
+            obs_fi.poi = compute_single_poi(obs_fi.verts, {}, 0.5).c;
+            obs_fi.aabb = polygon_aabb(obs_fi.verts);
+            for (const auto& it : items) {
+                if (!it.aabb.overlaps_margin(obs_fi.aabb, req_gap + 1e-6)) continue;
+                double d = checker_detail::exact_item_pair_dist(it, obs_fi, req_gap);
+                if (d < req_gap) {
+                    any_error = true;
+                    std::ostringstream oss;
+                    oss << "Defect zone violation between placement #" << it.orig_index
+                        << " and obstacle '" << ob.id << "': dist=" << std::fixed << std::setprecision(7) << d;
+                    add_err(oss.str());
                 }
             }
         }

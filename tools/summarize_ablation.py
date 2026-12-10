@@ -72,9 +72,19 @@ def summarize(csv_path: Path):
         nv = sum(1 for r in sub if r["valid"] and r["errors"] == 0)
         sc = {}
         for r in sub:
-            key = "periodic" if r["src"].startswith("periodic") else (
-                "phase2_gls" if r["src"].startswith("phase2") else "flat_batch"
-            )
+            s = r["src"]
+            if "vbd" in s:
+                key = "vbd"
+            elif s.startswith("mix_dp"):
+                key = "mix_dp"
+            elif s.startswith("frieze_p2"):
+                key = "frieze_p2"
+            elif s.startswith("periodic"):
+                key = "periodic_p1"
+            elif s.startswith("phase2"):
+                key = "phase2_gls"
+            else:
+                key = "flat_batch"
             sc[key] = sc.get(key, 0) + 1
         sc_str = ", ".join(f"{k}:{v}" for k, v in sorted(sc.items(), key=lambda x: -x[1]))
         print(
@@ -84,7 +94,54 @@ def summarize(csv_path: Path):
         )
 
 
-if __name__ == "__main__":
-    for p in sys.argv[1:]:
-        summarize(Path(p))
+def compare_csvs(paths):
+    loaded = [(p.stem, load_csv(p)) for p in paths]
+    print("### Head-to-Head Comparison Across Runs")
+    print("| Run | Files | Valid | Mean Util % | Median Util % | Min Util % | Max Util % | Mean Gap | Mean Time (s) | Min Gap (mm) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name, rows in loaded:
+        nv = sum(1 for r in rows if r["valid"] and r["errors"] == 0)
+        utils = [r["util_pct"] for r in rows]
+        gaps = [r["gap_to_tight"] for r in rows]
+        times = [r["time_s"] for r in rows]
+        mg = min((r["min_gap"] for r in rows if r["min_gap"] > 0), default=0.0)
+        print(
+            f"| `{name}` | {len(rows)} | {nv}/{len(rows)} | "
+            f"{statistics.mean(utils):.2f}% | {statistics.median(utils):.2f}% | "
+            f"{min(utils):.2f}% | {max(utils):.2f}% | "
+            f"{statistics.mean(gaps):.2f} | {statistics.mean(times):.2f}s | {mg:.4f} |"
+        )
+    print()
+
+    if len(loaded) >= 2:
+        # Pairwise delta vs every prior run on common files
+        last_name, last_rows = loaded[-1]
+        last_map = {r["file"]: r for r in last_rows}
+        print(f"### Paired Deltas (`{last_name}` vs Earlier Tiers)")
+        print("| Baseline Tier | Common Files | Wins (`+n`) | Ties | Losses (`-n`) | Total Δ Sets | Mean Δ Util % | Δ Util (`n_inst>=24`) |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for base_name, base_rows in loaded[:-1]:
+            common = [r for r in base_rows if r["file"] in last_map]
+            if not common:
+                continue
+            wins = sum(1 for r in common if last_map[r["file"]]["n"] > r["n"])
+            ties = sum(1 for r in common if last_map[r["file"]]["n"] == r["n"])
+            losses = sum(1 for r in common if last_map[r["file"]]["n"] < r["n"])
+            d_sets = sum(last_map[r["file"]]["n"] - r["n"] for r in common)
+            d_util = statistics.mean(last_map[r["file"]]["util_pct"] - r["util_pct"] for r in common)
+            big = [r for r in common if r["n_inst"] >= 24]
+            d_big = statistics.mean(last_map[r["file"]]["util_pct"] - r["util_pct"] for r in big) if big else 0.0
+            print(
+                f"| `{base_name}` | {len(common)} | {wins} | {ties} | {losses} | "
+                f"{d_sets:+d} | {d_util:+.2f}% | {d_big:+.2f}% ({len(big)} files) |"
+            )
         print()
+
+
+if __name__ == "__main__":
+    paths = [Path(p) for p in sys.argv[1:]]
+    for p in paths:
+        summarize(p)
+        print()
+    if len(paths) >= 2:
+        compare_csvs(paths)

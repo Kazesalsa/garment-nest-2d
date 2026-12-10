@@ -26,11 +26,18 @@ def polygon_area(verts):
     return 0.5 * abs(a)
 
 
-def render(prob_path: Path, sol_path: Path, svg_path: Path):
+def render(prob_path: Path, sol_path: Path, svg_path: Path, obstacles_path: Path = None):
     with open(prob_path) as f:
         prob = json.load(f)
     with open(sol_path) as f:
         sol = json.load(f)
+
+    obstacles = list(prob.get("obstacles", prob.get("defects", [])))
+    if obstacles_path is not None and obstacles_path.exists():
+        obs_data = json.loads(obstacles_path.read_text())
+        if isinstance(obs_data, dict):
+            obs_data = obs_data.get("obstacles", obs_data.get("defects", []))
+        obstacles.extend(obs_data)
 
     L = float(prob["L"])
     W = float(prob["W"])
@@ -65,15 +72,32 @@ def render(prob_path: Path, sol_path: Path, svg_path: Path):
     def ty(y):
         return header_h + margin + (W - y) * scale
 
+    obs_suffix = f" | Defect Zones={len(obstacles)}" if obstacles else ""
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w:.1f}" height="{svg_h:.1f}" '
         f'viewBox="0 0 {svg_w:.1f} {svg_h:.1f}">',
+        '<defs><pattern id="defectHatch" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">'
+        '<line x1="0" y1="0" x2="0" y2="8" stroke="#ef4444" stroke-width="2" stroke-opacity="0.7"/></pattern></defs>',
         '<rect width="100%" height="100%" fill="#0f172a"/>',
         f'<text x="{margin:.1f}" y="30" fill="#f8fafc" font-family="monospace" font-size="18" font-weight="bold">'
-        f'{prob_path.stem} | n={n_sets} sets | Util={util:.2f}% | WA={wa:,.0f} mm² | Pieces={len(placements)}</text>',
+        f'{prob_path.stem} | n={n_sets} sets | Util={util:.2f}% | WA={wa:,.0f} mm² | Pieces={len(placements)}{obs_suffix}</text>',
         f'<rect x="{margin:.1f}" y="{header_h + margin:.1f}" width="{L * scale:.2f}" height="{W * scale:.2f}" '
         f'fill="#1e293b" stroke="#94a3b8" stroke-width="2"/>',
     ]
+
+    for ob in obstacles:
+        verts = ob.get("vertices", ob) if isinstance(ob, dict) else ob
+        if len(verts) >= 3:
+            pts = " ".join(f"{tx(x):.2f},{ty(y):.2f}" for x, y in verts)
+            cx = sum(x for x, _ in verts) / len(verts)
+            cy = sum(y for _, y in verts) / len(verts)
+            lines.append(
+                f'<polygon points="{pts}" fill="url(#defectHatch)" stroke="#ef4444" stroke-width="2" stroke-dasharray="6,3"/>'
+            )
+            lines.append(
+                f'<text x="{tx(cx):.1f}" y="{ty(cy):.1f}" fill="#fca5a5" font-family="monospace" font-size="13" '
+                f'font-weight="bold" text-anchor="middle">DEFECT</text>'
+            )
 
     for pl in placements:
         pid = pl["piece_id"]
@@ -100,7 +124,8 @@ def render(prob_path: Path, sol_path: Path, svg_path: Path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print("Usage: render_svg.py <problem.json> <solution.json> <out.svg>")
+    if len(sys.argv) not in (4, 5):
+        print("Usage: render_svg.py <problem.json> <solution.json> <out.svg> [obstacles.json]")
         sys.exit(1)
-    render(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+    obs_p = Path(sys.argv[4]) if len(sys.argv) == 5 else None
+    render(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), obs_p)

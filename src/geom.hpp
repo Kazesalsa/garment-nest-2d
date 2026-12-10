@@ -744,31 +744,37 @@ inline Disk compute_single_poi(
 inline std::vector<Disk> compute_surrogate_disks(
     const std::vector<Pt>& poly,
     const CalipersInfo& cal,
-    int max_pois = 8) {
+    int max_pois = 14) {
     std::vector<Disk> disks;
-    disks.reserve(max_pois + 8);
+    const int hard_cap = 24;
+    disks.reserve(hard_cap);
 
+    const double poly_area = std::max(1.0, std::fabs(polygon_signed_area(poly)));
     Disk p1 = compute_single_poi(poly, disks, 0.15);
     if (p1.r <= 0.0) {
-        // Fallback: interior point near centroid/bbox
         disks.push_back({p1.c, 0.0});
         return disks;
     }
     disks.push_back(p1);
+    double cov_area = kPi * p1.r * p1.r;
 
-    double min_r = std::max(0.5, p1.r * 0.12);
-    for (int k = 1; k < max_pois; ++k) {
+    const double min_r = std::max(0.5, p1.r * 0.10);
+    const int lim = std::min(max_pois, 16);
+    for (int k = 1; k < lim; ++k) {
+        double ratio = cov_area / poly_area;
+        if (k >= 6 && ratio >= 0.90) break;
+        if (k >= 10 && ratio >= 0.80) break;
         Disk pk = compute_single_poi(poly, disks, std::max(0.2, p1.r * 0.02));
         if (pk.r < min_r) break;
         disks.push_back(pk);
+        cov_area += kPi * pk.r * pk.r;
     }
 
     // For thin high-aspect shapes (aspect > 4), add medial-axis spine samples toward tips (G2)
     double aspect = (cal.obb_wid > 1e-9) ? (cal.obb_len / cal.obb_wid) : 1.0;
-    if (aspect > 4.0) {
+    if (aspect > 4.0 && static_cast<int>(disks.size()) < hard_cap) {
         double c = std::cos(cal.obb_angle);
         double s = std::sin(cal.obb_angle);
-        // Project vertices into OBB coordinates
         double min_u = 1e30, max_u = -1e30, min_v = 1e30, max_v = -1e30;
         for (const auto& p : poly) {
             double u = c * p.x - s * p.y;
@@ -779,15 +785,13 @@ inline std::vector<Disk> compute_surrogate_disks(
             if (v > max_v) max_v = v;
         }
         const int n_slices = 10;
-        for (int sl = 0; sl < n_slices; ++sl) {
+        for (int sl = 0; sl < n_slices && static_cast<int>(disks.size()) < hard_cap; ++sl) {
             double frac = (sl + 0.5) / n_slices;
             double u = min_u + frac * (max_u - min_u);
-            // Sample 5 points across v to locate interior center of this cross-section
             Pt best_pt{0, 0};
             double best_d = 0.0;
             for (int j = 1; j <= 5; ++j) {
                 double v = min_v + (j / 6.0) * (max_v - min_v);
-                // Inverse rotation: x = c*u + s*v, y = -s*u + c*v
                 Pt cand{c * u + s * v, -s * u + c * v};
                 double d = point_signed_dist_polygon(cand, poly);
                 if (d > best_d) {
@@ -806,6 +810,7 @@ inline std::vector<Disk> compute_surrogate_disks(
             }
         }
     }
+    if (static_cast<int>(disks.size()) > hard_cap) disks.resize(hard_cap);
     return disks;
 }
 

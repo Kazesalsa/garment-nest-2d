@@ -19,6 +19,15 @@ struct EdgeBlock {
     AABB aabb;
 };
 
+constexpr int kMaxSurrogatePoles = 24;
+
+struct DisksSoA {
+    int n = 0;
+    alignas(32) float x[kMaxSurrogatePoles]{};
+    alignas(32) float y[kMaxSurrogatePoles]{};
+    alignas(32) float r[kMaxSurrogatePoles]{};
+};
+
 struct PlacedItem {
     int id = -1;
     int type_idx = -1;
@@ -32,11 +41,22 @@ struct PlacedItem {
     AABB aabb;
     Pt poi{0.0, 0.0};
     std::vector<Disk> disks;
+    DisksSoA soa; // 32-byte aligned float SoA surrogate poles for AVX2 disk severity
     std::vector<Pt> verts;
     std::vector<EdgeBlock> blocks;
 
     // Grid cell range currently occupied (for O(cells) incremental remove/update)
     int gx0 = 0, gx1 = -1, gy0 = 0, gy1 = -1;
+
+    void sync_soa() {
+        int nd = std::min(kMaxSurrogatePoles, static_cast<int>(disks.size()));
+        soa.n = nd;
+        for (int i = 0; i < nd; ++i) {
+            soa.x[i] = static_cast<float>(disks[i].c.x);
+            soa.y[i] = static_cast<float>(disks[i].c.y);
+            soa.r[i] = static_cast<float>(disks[i].r);
+        }
+    }
 };
 
 struct CollisionInfo {
@@ -52,9 +72,62 @@ struct CollisionInfo {
 // Reusable workspace for evaluating prospective placements with zero heap allocations
 struct EvalBuffer {
     PlacedItem item;
+    PlacedItem ht_item; // Half-turn image sigma_0(item) for Frieze-Group p2
     std::vector<uint32_t> seen;
     uint32_t stamp = 0;
 };
+
+inline void shift_item_x(PlacedItem& it, double dx) {
+    if (std::fabs(dx) <= 1e-12) return;
+    it.tf.x += dx;
+    it.aabb.min_x += dx;
+    it.aabb.max_x += dx;
+    it.poi.x += dx;
+    for (auto& d : it.disks) d.c.x += dx;
+    const float fdx = static_cast<float>(dx);
+    for (int i = 0; i < it.soa.n; ++i) it.soa.x[i] += fdx;
+    for (auto& v : it.verts) v.x += dx;
+    for (auto& b : it.blocks) {
+        b.aabb.min_x += dx;
+        b.aabb.max_x += dx;
+    }
+}
+
+// Pure SO(2) 180-degree half-turn around (0, W/2): (x, y, theta) -> (-x, W - y, theta + pi).
+// Preserves CCW winding (det = +1, zero reflection) and strip bounds y in [0, W]!
+inline void build_half_turn_image(const PlacedItem& src, double W, PlacedItem& dst) {
+    dst.id = src.id;
+    dst.type_idx = src.type_idx;
+    dst.active = src.active;
+    dst.is_circle = src.is_circle;
+    dst.radius = src.radius;
+    dst.diameter = src.diameter;
+    dst.shape_penalty = src.shape_penalty;
+    dst.tf = {-src.tf.x, W - src.tf.y, wrap_angle(src.tf.theta + kPi)};
+    dst.poi = {-src.poi.x, W - src.poi.y};
+    dst.aabb = {-src.aabb.max_x, W - src.aabb.max_y, -src.aabb.min_x, W - src.aabb.min_y};
+    dst.disks.resize(src.disks.size());
+    for (size_t i = 0; i < src.disks.size(); ++i) {
+        dst.disks[i] = {{-src.disks[i].c.x, W - src.disks[i].c.y}, src.disks[i].r};
+    }
+    dst.soa.n = src.soa.n;
+    const float fW = static_cast<float>(W);
+    for (int i = 0; i < src.soa.n; ++i) {
+        dst.soa.x[i] = -src.soa.x[i];
+        dst.soa.y[i] = fW - src.soa.y[i];
+        dst.soa.r[i] = src.soa.r[i];
+    }
+    dst.verts.resize(src.verts.size());
+    for (size_t i = 0; i < src.verts.size(); ++i) {
+        dst.verts[i] = {-src.verts[i].x, W - src.verts[i].y};
+    }
+    dst.blocks.resize(src.blocks.size());
+    for (size_t i = 0; i < src.blocks.size(); ++i) {
+        const auto& sb = src.blocks[i];
+        dst.blocks[i] = {sb.start, sb.end,
+                         {-sb.aabb.max_x, W - sb.aabb.max_y, -sb.aabb.min_x, W - sb.aabb.min_y}};
+    }
+}
 
 inline void build_item_geometry(
     const PieceProto& proto,
@@ -75,6 +148,10 @@ inline void build_item_geometry(
                     c.x + proto.radius, c.y + proto.radius};
         out.disks.resize(1);
         out.disks[0] = {c, proto.radius};
+        out.soa.n = 1;
+        out.soa.x[0] = static_cast<float>(c.x);
+        out.soa.y[0] = static_cast<float>(c.y);
+        out.soa.r[0] = static_cast<float>(proto.radius);
         out.verts.clear();
         out.blocks.clear();
         return;
@@ -95,13 +172,17 @@ inline void build_item_geometry(
     }
     out.aabb = box;
 
-    // Transform surrogate disks (disks[0] is guaranteed PoI #1)
-    const size_t nd = proto.disks.size();
+    // Transform surrogate disks (disks[0] is guaranteed PoI #1) + populate aligned float SoA
+    const size_t nd = std::min<size_t>(kMaxSurrogatePoles, proto.disks.size());
     out.disks.resize(nd);
+    out.soa.n = static_cast<int>(nd);
     for (size_t i = 0; i < nd; ++i) {
         Pt c{tf.x + cs * proto.disks[i].c.x - sn * proto.disks[i].c.y,
              tf.y + sn * proto.disks[i].c.x + cs * proto.disks[i].c.y};
         out.disks[i] = {c, proto.disks[i].r};
+        out.soa.x[i] = static_cast<float>(c.x);
+        out.soa.y[i] = static_cast<float>(c.y);
+        out.soa.r[i] = static_cast<float>(proto.disks[i].r);
     }
     out.poi = (nd > 0) ? out.disks[0].c : Pt{tf.x, tf.y};
 
@@ -122,32 +203,35 @@ inline void build_item_geometry(
     }
 }
 
-// Compute Sparrow Section 6.2 & 6.3 decaying disk overlap severity (including kerf g/2 on each disk)
+// Compute Sparrow Section 6.2 & 6.3 decaying disk overlap severity (AVX2 float SoA inner loop!)
 inline double compute_sparrow_disk_severity(
     const PlacedItem& a, const PlacedItem& b, double shift_bx, double g_eff) {
-    const double eps = 0.01 * std::max(a.diameter, b.diameter);
-    const double half_g = 0.5 * g_eff;
-    double alpha = 0.0;
-    for (const auto& da : a.disks) {
-        const double ra = da.r + half_g;
-        const double diam_a = 2.0 * ra;
-        for (const auto& db : b.disks) {
-            const double rb = db.r + half_g;
-            const double dx = da.c.x - (db.c.x + shift_bx);
-            const double dy = da.c.y - db.c.y;
-            const double d = std::hypot(dx, dy);
-            const double delta = (ra + rb) - d; // >0 if effective disks overlap
-            double delta_p;
-            if (delta > eps) {
-                delta_p = delta;
-            } else {
-                delta_p = (eps * eps) / (-delta + 2.0 * eps);
-            }
-            alpha += delta_p * std::min(diam_a, 2.0 * rb);
+    const float eps = static_cast<float>(0.01 * std::max(a.diameter, b.diameter));
+    const float eps2 = eps * eps;
+    const float two_eps = 2.0f * eps;
+    const float half_g = static_cast<float>(0.5 * g_eff);
+    const float fsh = static_cast<float>(shift_bx);
+    const int na = a.soa.n;
+    const int nb = b.soa.n;
+    float alpha = 0.0f;
+    for (int i = 0; i < na; ++i) {
+        const float ax = a.soa.x[i] - fsh;
+        const float ay = a.soa.y[i];
+        const float ra = a.soa.r[i] + half_g;
+        const float diam_a = 2.0f * ra;
+        for (int j = 0; j < nb; ++j) {
+            const float rb = b.soa.r[j] + half_g;
+            const float dx = ax - b.soa.x[j];
+            const float dy = ay - b.soa.y[j];
+            const float d = std::sqrt(dx * dx + dy * dy);
+            const float delta = (ra + rb) - d;
+            const float delta_p = (delta > eps) ? delta : (eps2 / (-delta + two_eps));
+            const float min_d = (diam_a < 2.0f * rb) ? diam_a : (2.0f * rb);
+            alpha += delta_p * min_d;
         }
     }
     const double lambda_ab = std::sqrt(a.shape_penalty * b.shape_penalty);
-    return std::sqrt(std::max(alpha, 1e-12)) * lambda_ab;
+    return std::sqrt(std::max(static_cast<double>(alpha), 1e-12)) * lambda_ab;
 }
 
 // Evaluate collision & severity between A and (B shifted by +shift_bx along x)
@@ -470,12 +554,16 @@ after_edges:
 }
 
 // ============================================================================
-// Collision Detection Engine (Flat [0, L] x [0, W] AND Periodic S^1_dx x [0, W])
+// Collision Detection Engine:
+//   - Flat [0, L] x [0, W] (with optional static defect obstacles)
+//   - Periodic Frieze p1 (S^1_dx x [0, W], pure translation)
+//   - Periodic Frieze p2 (180-deg half-turn SO(2) around (0, W/2) & (dx, W/2))
 // ============================================================================
 class CDE {
 public:
     bool periodic = false;
-    double L = 6000.0; // Strip length (Flat) or cylinder circumference dx (Periodic)
+    bool frieze_p2 = false; // If true (with periodic=true), odd tiles undergo SO(2) 180-deg half-turn!
+    double L = 6000.0;      // Strip length (Flat) or half-pitch/pitch dx (Periodic)
     double W = 1500.0;
     double g_eff = kDefaultGapEff;
     double bound_margin = 2e-5; // Strictly inside [0, L] x [0, W] for strict_solver() safety
@@ -483,8 +571,10 @@ public:
 
     std::vector<PieceProto> protos;
     std::vector<PlacedItem> items;
+    std::vector<PlacedItem> ht_items;  // Cached sigma_0(items[j]) images when frieze_p2 == true
+    std::vector<PlacedItem> obstacles; // Optional static fabric defect zones (empty in standard mode)
 
-    // Flat uniform spatial hash grid (in periodic mode, cell_x = L / nx is an exact divisor of L!)
+    // Flat uniform spatial hash grid (in periodic p1 mode, cell_x = L / nx is an exact divisor of L!)
     double cell_x = 180.0;
     double cell_y = 180.0;
     int nx = 1;
@@ -492,16 +582,65 @@ public:
     std::vector<std::vector<int>> cells;
 
     void init(const std::vector<PieceProto>& protos_, double L_, double W_,
-              bool periodic_ = false, bool use_outer_ = true, double g_eff_ = kDefaultGapEff) {
+              bool periodic_ = false, bool use_outer_ = true,
+              double g_eff_ = kDefaultGapEff, bool frieze_p2_ = false) {
         protos = protos_;
         L = L_;
         W = W_;
         periodic = periodic_;
+        frieze_p2 = periodic_ && frieze_p2_;
         use_outer = use_outer_;
         g_eff = g_eff_;
         bound_margin = 2e-5;
         items.clear();
+        ht_items.clear();
+        obstacles.clear();
         rebuild_grid();
+    }
+
+    void set_gap_eff(double new_g) {
+        if (std::fabs(g_eff - new_g) < 1e-12) return;
+        g_eff = new_g;
+    }
+
+    void clear_obstacles() { obstacles.clear(); }
+
+    void add_obstacle(const std::vector<Pt>& world_verts) {
+        if (world_verts.size() < 3) return;
+        PlacedItem ob;
+        ob.id = -1 - static_cast<int>(obstacles.size());
+        ob.type_idx = -1;
+        ob.active = true;
+        ob.is_circle = false;
+        ob.verts = world_verts;
+        if (polygon_signed_area(ob.verts) < 0.0) {
+            std::reverse(ob.verts.begin(), ob.verts.end());
+        }
+        ob.aabb = polygon_aabb(ob.verts);
+        ob.diameter = std::hypot(ob.aabb.width(), ob.aabb.height());
+        ob.shape_penalty = 2.0;
+        ob.poi = compute_single_poi(ob.verts, {}, 0.5).c;
+        auto ob_hull = convex_hull(ob.verts);
+        ob.disks = compute_surrogate_disks(ob.verts, compute_calipers(ob_hull), 8);
+        ob.sync_soa();
+        ob.blocks.clear();
+        const int nvi = static_cast<int>(ob.verts.size());
+        const int bsz = static_cast<int>(kEdgeBlockSize);
+        for (int s = 0; s < nvi; s += bsz) {
+            int e = std::min(nvi, s + bsz);
+            AABB ba;
+            for (int k = s; k < e; ++k) {
+                ba.expand(ob.verts[k]);
+                ba.expand(ob.verts[(k + 1 == nvi) ? 0 : (k + 1)]);
+            }
+            ob.blocks.push_back({s, e, ba});
+        }
+        obstacles.push_back(std::move(ob));
+    }
+
+    void set_obstacles_from_specs(const std::vector<ObstacleSpec>& specs) {
+        obstacles.clear();
+        for (const auto& s : specs) add_obstacle(s.vertices);
     }
 
     void rebuild_grid() {
@@ -516,11 +655,16 @@ public:
         }
         ny = std::max(1, static_cast<int>(std::ceil(W / cell_y)) + 1);
         cells.assign(static_cast<size_t>(nx * ny), {});
-        for (auto& it : items) {
+        if (frieze_p2) ht_items.resize(items.size());
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+            auto& it = items[idx];
             it.gx0 = 0; it.gx1 = -1; it.gy0 = 0; it.gy1 = -1;
             if (it.active) {
                 if (periodic) canonicalize_periodic_item(it);
+                if (frieze_p2) build_half_turn_image(it, W, ht_items[idx]);
                 insert_into_grid(it);
+            } else if (frieze_p2) {
+                ht_items[idx].active = false;
             }
         }
     }
@@ -535,58 +679,67 @@ public:
     void set_use_outer(bool flag) {
         if (use_outer == flag) return;
         use_outer = flag;
-        for (auto& it : items) {
+        if (frieze_p2) ht_items.resize(items.size());
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+            auto& it = items[idx];
             if (!it.active) continue;
             remove_from_grid(it);
             build_item_geometry(protos[it.type_idx], it.tf, use_outer, it);
             if (periodic) canonicalize_periodic_item(it);
+            if (frieze_p2) build_half_turn_image(it, W, ht_items[idx]);
             insert_into_grid(it);
         }
     }
 
-    // Wrap angle into [0, 2*pi) and x into [0, L) in periodic mode
+    // Wrap angle into [0, 2*pi) and x into [0, L) (p1) or [0, 2L) (p2)
     Transform2D normalize_tf(Transform2D tf) const {
         tf.theta = wrap_angle(tf.theta);
         if (periodic && L > 1e-9) {
-            tf.x = std::fmod(tf.x, L);
-            if (tf.x < 0.0) tf.x += L;
-            if (tf.x >= L) tf.x -= L;
+            double per = frieze_p2 ? (2.0 * L) : L;
+            tf.x = std::fmod(tf.x, per);
+            if (tf.x < 0.0) tf.x += per;
+            if (tf.x >= per) tf.x -= per;
         }
         return tf;
     }
 
-    // Shift item by integer multiple of L so its AABB x-center lies strictly in [0, L)
-    // Guarantees periodic image shifts sh in {-1, 0, +1} are 100% mathematically complete!
+    // Canonicalize AABB x-center into [0, L) preserving exact symmetry orbit (p1 or p2)
     void canonicalize_periodic_item(PlacedItem& it) const {
         if (!periodic || L <= 1e-9) return;
         double cx = 0.5 * (it.aabb.min_x + it.aabb.max_x);
-        double target = std::fmod(cx, L);
-        if (target < 0.0) target += L;
-        if (target >= L) target -= L;
-        double dx = target - cx;
-        if (std::fabs(dx) > 1e-9) {
-            it.tf.x += dx;
-            it.aabb.min_x += dx;
-            it.aabb.max_x += dx;
-            it.poi.x += dx;
-            for (auto& d : it.disks) d.c.x += dx;
-            for (auto& v : it.verts) v.x += dx;
-            for (auto& b : it.blocks) {
-                b.aabb.min_x += dx;
-                b.aabb.max_x += dx;
+        if (!frieze_p2) {
+            double target = std::fmod(cx, L);
+            if (target < 0.0) target += L;
+            if (target >= L) target -= L;
+            double dx = target - cx;
+            if (std::fabs(dx) > 1e-9) shift_item_x(it, dx);
+        } else {
+            const double per2 = 2.0 * L;
+            double mod2 = std::fmod(cx, per2);
+            if (mod2 < 0.0) mod2 += per2;
+            if (mod2 >= per2) mod2 -= per2;
+            double dx = mod2 - cx;
+            if (std::fabs(dx) > 1e-9) shift_item_x(it, dx);
+            if (mod2 >= L) {
+                // Fold [L, 2L) back into (0, L] via exact half-turn around (L, W/2)!
+                PlacedItem tmp;
+                build_half_turn_image(it, W, tmp);
+                shift_item_x(tmp, 2.0 * L);
+                it = std::move(tmp);
             }
         }
     }
 
-    // Check container bounds (and periodic self-wrap width guard G5!)
+    // Check container bounds (and periodic self-wrap width guard!)
     bool inside_container(const PlacedItem& it) const {
         double m = bound_margin;
-        // Relax margin to 0 only if the piece itself is virtually as tall/wide as the sheet
         double my = (it.aabb.height() > W - 4.0 * m) ? 0.0 : m;
         if (it.aabb.min_y < my || it.aabb.max_y > W - my) return false;
         if (periodic) {
-            // Strict self-collision guard across periodic seam (G5)
-            if (it.aabb.width() > L - g_eff) return false;
+            // In p1, same-y copy is at +L so width <= L - g_eff.
+            // In p2, same-y copy is at +2L (and Tiles +-3 never reach Tile 0 when width <= 1.85*L)!
+            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
+            if (it.aabb.width() > max_w) return false;
             return true;
         } else {
             double mx = (it.aabb.width() > L - 4.0 * m) ? 0.0 : m;
@@ -603,7 +756,8 @@ public:
         if (h > W) return false;
         double my = (h > W - 4.0 * bound_margin) ? 0.0 : bound_margin;
         if (periodic) {
-            if (w > L - g_eff) return false;
+            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
+            if (w > max_w) return false;
         } else {
             if (w > L) return false;
         }
@@ -632,6 +786,10 @@ public:
         tf = normalize_tf(tf);
         build_item_geometry(protos[type_idx], tf, use_outer, it);
         if (periodic) canonicalize_periodic_item(it);
+        if (frieze_p2) {
+            ht_items.emplace_back();
+            build_half_turn_image(it, W, ht_items.back());
+        }
         insert_into_grid(it);
         return id;
     }
@@ -641,6 +799,9 @@ public:
         if (!it.active) return;
         remove_from_grid(it);
         it.active = false;
+        if (frieze_p2 && id < static_cast<int>(ht_items.size())) {
+            ht_items[id].active = false;
+        }
     }
 
     void move_item(int id, Transform2D tf) {
@@ -650,6 +811,10 @@ public:
         tf = normalize_tf(tf);
         build_item_geometry(protos[it.type_idx], tf, use_outer, it);
         if (periodic) canonicalize_periodic_item(it);
+        if (frieze_p2) {
+            if (static_cast<int>(ht_items.size()) <= id) ht_items.resize(items.size());
+            build_half_turn_image(it, W, ht_items[id]);
+        }
         insert_into_grid(it);
     }
 
@@ -659,6 +824,36 @@ public:
         build_item_geometry(protos[type_idx], tf, use_outer, buf.item);
         if (periodic) canonicalize_periodic_item(buf.item);
         if (!inside_container(buf.item)) return false;
+
+        if (frieze_p2) {
+            // 1. Self-collision against own 180-deg half-turn copies in Tile -1 (sigma_0) and Tile +1 (sigma_L)
+            build_half_turn_image(buf.item, W, buf.ht_item);
+            if (evaluate_pair_collision(buf.item, buf.ht_item, 0.0, g_eff, false).collided) return false;
+            if (evaluate_pair_collision(buf.item, buf.ht_item, 2.0 * L, g_eff, false).collided) return false;
+
+            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
+            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+            const int N = static_cast<int>(items.size());
+            for (int j = 0; j < N; ++j) {
+                if (j == ignore_id || !items[j].active) continue;
+                // Tile 0 (same orientation)
+                if (evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, false).collided) return false;
+                // Tile -1 (sigma_0) and Tile +1 (sigma_L = sigma_0 + 2L)
+                if (evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, false).collided) return false;
+                if (evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, false).collided) return false;
+                // Tile -2 and Tile +2 (needed when pieces overhang across seams)
+                if (check_m2 && evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, false).collided) return false;
+                if (check_p2 && evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, false).collided) return false;
+            }
+            return true;
+        }
+
+        if (!obstacles.empty() && !periodic) {
+            for (const auto& ob : obstacles) {
+                auto ci = evaluate_pair_collision(buf.item, ob, 0.0, g_eff, false);
+                if (ci.collided) return false;
+            }
+        }
 
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
@@ -690,6 +885,41 @@ public:
         return true;
     }
 
+    // Evaluate static obstacle collision severity for an item (returns 0 if obstacle-free)
+    double query_obstacle_loss(
+        const PlacedItem& item,
+        std::vector<CollisionInfo>* obs_hits = nullptr) const {
+        if (obs_hits) obs_hits->clear();
+        if (obstacles.empty() || periodic) return 0.0;
+        double loss = 0.0;
+        for (const auto& ob : obstacles) {
+            auto ci = evaluate_pair_collision(item, ob, 0.0, g_eff, true);
+            if (ci.collided) {
+                loss += ci.severity;
+                if (obs_hits) obs_hits->push_back(ci);
+            }
+        }
+        return loss;
+    }
+
+    // Evaluate Frieze-p2 self-seam collision severity (item against its own 180-deg images)
+    double query_p2_self_loss(
+        const PlacedItem& item, PlacedItem& ht_buf,
+        std::vector<CollisionInfo>* self_hits = nullptr) const {
+        if (self_hits) self_hits->clear();
+        if (!frieze_p2) return 0.0;
+        build_half_turn_image(item, W, ht_buf);
+        double loss = 0.0;
+        for (double sh : {0.0, 2.0 * L}) {
+            auto ci = evaluate_pair_collision(item, ht_buf, sh, g_eff, true);
+            if (ci.collided) {
+                loss += ci.severity;
+                if (self_hits) self_hits->push_back(ci);
+            }
+        }
+        return loss;
+    }
+
     // Collect all colliding neighbors + severity + SE(2) gap normal for a prospective placement
     struct NeighborHit {
         int other_id = -1;
@@ -703,6 +933,26 @@ public:
         tf = normalize_tf(tf);
         build_item_geometry(protos[type_idx], tf, use_outer, buf.item);
         if (periodic) canonicalize_periodic_item(buf.item);
+
+        if (frieze_p2) {
+            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
+            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+            const int N = static_cast<int>(items.size());
+            for (int j = 0; j < N; ++j) {
+                if (j == ignore_id || !items[j].active) continue;
+                CollisionInfo worst;
+                auto upd = [&](const CollisionInfo& ci) {
+                    if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
+                };
+                upd(evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, true));
+                upd(evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, true));
+                upd(evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, true));
+                if (check_m2) upd(evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, true));
+                if (check_p2) upd(evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, true));
+                if (worst.collided) hits_out.push_back({j, worst});
+            }
+            return;
+        }
 
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
@@ -746,6 +996,19 @@ public:
         if (id < 0 || id >= static_cast<int>(items.size()) || !items[id].active) return;
         const AABB& a = items[id].aabb;
 
+        if (frieze_p2) {
+            const int N = static_cast<int>(items.size());
+            for (int j = 0; j < N; ++j) {
+                if (j == id || !items[j].active) continue;
+                if (a.overlaps_margin(items[j].aabb, radius)) { out.push_back(j); continue; }
+                if (a.overlaps_margin(ht_items[j].aabb, radius)) { out.push_back(j); continue; }
+                AABB htp = ht_items[j].aabb;
+                htp.min_x += 2.0 * L; htp.max_x += 2.0 * L;
+                if (a.overlaps_margin(htp, radius)) { out.push_back(j); continue; }
+            }
+            return;
+        }
+
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
         int gx0, gx1, gy0, gy1;
@@ -778,16 +1041,66 @@ public:
     }
 
     // Evaluate weighted GLS loss of moving item `id` to prospective transform `tf`
-    // (returns +inf if outside container bounds)
+    // Supports optional `upper_bound` early-abort (sparrow/jagua-rs style!)
     double evaluate_move_loss(
         int id, Transform2D tf, EvalBuffer& buf,
         const std::vector<double>& pair_weights, int stride,
         double* out_unweighted = nullptr,
-        std::vector<NeighborHit>* out_hits = nullptr) const {
+        std::vector<NeighborHit>* out_hits = nullptr,
+        double upper_bound = std::numeric_limits<double>::infinity()) const {
         tf = normalize_tf(tf);
         build_item_geometry(protos[items[id].type_idx], tf, use_outer, buf.item);
         if (periodic) canonicalize_periodic_item(buf.item);
         if (!inside_container(buf.item)) return std::numeric_limits<double>::infinity();
+
+        double w_loss = 0.0;
+        double u_loss = 0.0;
+        if (out_hits) out_hits->clear();
+        const bool can_abort = (!out_hits && std::isfinite(upper_bound));
+
+        if (frieze_p2) {
+            // 1. Self-seam collision against sigma_0 and sigma_L images (weighted by diagonal pair_weights[id,id])
+            double self_sev = query_p2_self_loss(buf.item, buf.ht_item, nullptr);
+            if (self_sev > 0.0) {
+                double sw = pair_weights.empty()
+                                ? 2.5
+                                : std::max(2.5, pair_weights[static_cast<size_t>(id) * stride + id]);
+                w_loss += sw * self_sev;
+                u_loss += self_sev;
+                if (can_abort && w_loss > upper_bound) {
+                    if (out_unweighted) *out_unweighted = u_loss;
+                    return w_loss;
+                }
+            }
+
+            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
+            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+            const int N = static_cast<int>(items.size());
+            for (int j = 0; j < N; ++j) {
+                if (j == id || !items[j].active) continue;
+                CollisionInfo worst;
+                auto upd = [&](const CollisionInfo& ci) {
+                    if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
+                };
+                upd(evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, true));
+                upd(evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, true));
+                upd(evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, true));
+                if (check_m2) upd(evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, true));
+                if (check_p2) upd(evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, true));
+                if (worst.collided) {
+                    double w = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
+                    w_loss += w * worst.severity;
+                    u_loss += worst.severity;
+                    if (out_hits) out_hits->push_back({j, worst});
+                    if (can_abort && w_loss > upper_bound) {
+                        if (out_unweighted) *out_unweighted = u_loss;
+                        return w_loss;
+                    }
+                }
+            }
+            if (out_unweighted) *out_unweighted = u_loss;
+            return w_loss;
+        }
 
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
@@ -799,9 +1112,17 @@ public:
         const int shift_lo = periodic ? -1 : 0;
         const int shift_hi = periodic ? 1 : 0;
 
-        double w_loss = 0.0;
-        double u_loss = 0.0;
-        if (out_hits) out_hits->clear();
+        if (!obstacles.empty() && !periodic) {
+            double obs_sev = query_obstacle_loss(buf.item, nullptr);
+            if (obs_sev > 0.0) {
+                w_loss += 6.0 * obs_sev;
+                u_loss += obs_sev;
+                if (can_abort && w_loss > upper_bound) {
+                    if (out_unweighted) *out_unweighted = u_loss;
+                    return w_loss;
+                }
+            }
+        }
 
         for (int cy = gy0; cy <= gy1; ++cy) {
             for (int cx_raw = gx0; cx_raw <= gx1; ++cx_raw) {
@@ -825,11 +1146,191 @@ public:
                         w_loss += w * worst.severity;
                         u_loss += worst.severity;
                         if (out_hits) out_hits->push_back({j, worst});
+                        if (can_abort && w_loss > upper_bound) {
+                            if (out_unweighted) *out_unweighted = u_loss;
+                            return w_loss;
+                        }
                     }
                 }
             }
         }
         if (out_unweighted) *out_unweighted = u_loss;
+        return w_loss;
+    }
+
+    // Ultra-fast smooth surrogate-disk loss (clamps flush to walls via 12-v hull, supports upper_bound early-abort!)
+    double evaluate_move_surrogate_loss(
+        int id, Transform2D& tf, EvalBuffer& buf,
+        const std::vector<double>& pair_weights, int stride,
+        double upper_bound = std::numeric_limits<double>::infinity()) const {
+        const PieceProto& pp = protos[items[id].type_idx];
+        tf = normalize_tf(tf);
+        const double cs = std::cos(tf.theta);
+        const double sn = std::sin(tf.theta);
+
+        AABB aabb;
+        if (pp.is_circle) {
+            aabb = {tf.x - pp.radius, tf.y - pp.radius, tf.x + pp.radius, tf.y + pp.radius};
+        } else {
+            const auto& hv = pp.hull_verts.empty() ? pp.local_verts : pp.hull_verts;
+            for (const Pt& v : hv) {
+                aabb.expand(Pt{tf.x + cs * v.x - sn * v.y, tf.y + sn * v.x + cs * v.y});
+            }
+        }
+        double h = aabb.height();
+        double w = aabb.width();
+        if (h > W) return std::numeric_limits<double>::infinity();
+        double m = bound_margin;
+        double my = (h > W - 4.0 * m) ? 0.0 : m;
+        if (aabb.min_y < my) {
+            double dy = my - aabb.min_y;
+            tf.y += dy; aabb.min_y += dy; aabb.max_y += dy;
+        } else if (aabb.max_y > W - my) {
+            double dy = aabb.max_y - (W - my);
+            tf.y -= dy; aabb.min_y -= dy; aabb.max_y -= dy;
+        }
+
+        if (periodic) {
+            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
+            if (w > max_w) return std::numeric_limits<double>::infinity();
+            if (L > 1e-9) {
+                if (!frieze_p2) {
+                    double cx = 0.5 * (aabb.min_x + aabb.max_x);
+                    double target = std::fmod(cx, L);
+                    if (target < 0.0) target += L;
+                    if (target >= L) target -= L;
+                    double shift_self = target - cx;
+                    aabb.min_x += shift_self; aabb.max_x += shift_self; tf.x += shift_self;
+                } else {
+                    const double per2 = 2.0 * L;
+                    double cx = 0.5 * (aabb.min_x + aabb.max_x);
+                    double mod2 = std::fmod(cx, per2);
+                    if (mod2 < 0.0) mod2 += per2;
+                    if (mod2 >= per2) mod2 -= per2;
+                    double shift_self = mod2 - cx;
+                    aabb.min_x += shift_self; aabb.max_x += shift_self; tf.x += shift_self;
+                    if (mod2 >= L) {
+                        tf = {2.0 * L - tf.x, W - tf.y, wrap_angle(tf.theta + kPi)};
+                        aabb = {2.0 * L - aabb.max_x, W - aabb.max_y, 2.0 * L - aabb.min_x, W - aabb.min_y};
+                    }
+                }
+            }
+        } else {
+            if (w > L) return std::numeric_limits<double>::infinity();
+            double mx = (w > L - 4.0 * m) ? 0.0 : m;
+            if (aabb.min_x < mx) {
+                double dx = mx - aabb.min_x;
+                tf.x += dx; aabb.min_x += dx; aabb.max_x += dx;
+            } else if (aabb.max_x > L - mx) {
+                double dx = aabb.max_x - (L - mx);
+                tf.x -= dx; aabb.min_x -= dx; aabb.max_x -= dx;
+            }
+        }
+
+        const double cs2 = std::cos(tf.theta);
+        const double sn2 = std::sin(tf.theta);
+        const int nd = std::min(kMaxSurrogatePoles, static_cast<int>(pp.disks.size()));
+        buf.item.soa.n = nd;
+        for (int k = 0; k < nd; ++k) {
+            const Disk& d = pp.disks[k];
+            buf.item.soa.x[k] = static_cast<float>(tf.x + cs2 * d.c.x - sn2 * d.c.y);
+            buf.item.soa.y[k] = static_cast<float>(tf.y + sn2 * d.c.x + cs2 * d.c.y);
+            buf.item.soa.r[k] = static_cast<float>(d.r);
+        }
+        buf.item.diameter = pp.calipers.d_feret;
+        buf.item.shape_penalty = pp.shape_penalty;
+
+        double w_loss = 0.0;
+        const bool can_abort = std::isfinite(upper_bound);
+
+        if (frieze_p2) {
+            const float fW = static_cast<float>(W);
+            buf.ht_item.soa.n = nd;
+            for (int k = 0; k < nd; ++k) {
+                buf.ht_item.soa.x[k] = -buf.item.soa.x[k];
+                buf.ht_item.soa.y[k] = fW - buf.item.soa.y[k];
+                buf.ht_item.soa.r[k] = buf.item.soa.r[k];
+            }
+            buf.ht_item.diameter = buf.item.diameter;
+            buf.ht_item.shape_penalty = buf.item.shape_penalty;
+            AABB hta = {-aabb.max_x, W - aabb.max_y, -aabb.min_x, W - aabb.min_y};
+            if (aabb.overlaps_margin(hta, g_eff)) {
+                w_loss += 2.5 * compute_sparrow_disk_severity(buf.item, buf.ht_item, 0.0, g_eff);
+            }
+            AABB hta2 = {hta.min_x + 2.0 * L, hta.min_y, hta.max_x + 2.0 * L, hta.max_y};
+            if (aabb.overlaps_margin(hta2, g_eff)) {
+                w_loss += 2.5 * compute_sparrow_disk_severity(buf.item, buf.ht_item, 2.0 * L, g_eff);
+            }
+            if (can_abort && w_loss > upper_bound) return w_loss;
+
+            const int N = static_cast<int>(items.size());
+            for (int j = 0; j < N; ++j) {
+                if (j == id || !items[j].active) continue;
+                double best_s = 0.0;
+                if (aabb.overlaps_margin(items[j].aabb, g_eff)) {
+                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, items[j], 0.0, g_eff));
+                }
+                if (aabb.overlaps_margin(ht_items[j].aabb, g_eff)) {
+                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, ht_items[j], 0.0, g_eff));
+                }
+                AABB ob2 = ht_items[j].aabb;
+                ob2.min_x += 2.0 * L; ob2.max_x += 2.0 * L;
+                if (aabb.overlaps_margin(ob2, g_eff)) {
+                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, ht_items[j], 2.0 * L, g_eff));
+                }
+                if (best_s > 0.0) {
+                    double pw = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
+                    w_loss += pw * best_s;
+                    if (can_abort && w_loss > upper_bound) return w_loss;
+                }
+            }
+            return w_loss;
+        }
+
+        ensure_seen(buf);
+        const uint32_t st = ++buf.stamp;
+        const double pad = g_eff + 1.0;
+        int gx0, gx1, gy0, gy1;
+        compute_cell_range(aabb, pad, gx0, gx1, gy0, gy1);
+
+        const int shift_lo = periodic ? -1 : 0;
+        const int shift_hi = periodic ? 1 : 0;
+
+        if (!obstacles.empty() && !periodic) {
+            for (const auto& ob : obstacles) {
+                if (!aabb.overlaps_margin(ob.aabb, g_eff)) continue;
+                w_loss += 6.0 * compute_sparrow_disk_severity(buf.item, ob, 0.0, g_eff);
+                if (can_abort && w_loss > upper_bound) return w_loss;
+            }
+        }
+
+        for (int cy = gy0; cy <= gy1; ++cy) {
+            for (int cx_raw = gx0; cx_raw <= gx1; ++cx_raw) {
+                int cx = wrap_cx(cx_raw);
+                const auto& bucket = cells[static_cast<size_t>(cy * nx + cx)];
+                for (int j : bucket) {
+                    if (j == id || buf.seen[j] == st) continue;
+                    buf.seen[j] = st;
+                    const PlacedItem& other = items[j];
+                    if (!other.active) continue;
+
+                    double best_s = 0.0;
+                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
+                        AABB ob = other.aabb;
+                        ob.min_x += sh * L;
+                        ob.max_x += sh * L;
+                        if (!aabb.overlaps_margin(ob, g_eff)) continue;
+                        double sev = compute_sparrow_disk_severity(buf.item, other, sh * L, g_eff);
+                        if (sev > best_s) best_s = sev;
+                    }
+                    if (best_s > 0.0) {
+                        double pw = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
+                        w_loss += pw * best_s;
+                        if (can_abort && w_loss > upper_bound) return w_loss;
+                    }
+                }
+            }
+        }
         return w_loss;
     }
 

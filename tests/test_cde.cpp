@@ -1,5 +1,7 @@
+#include "../src/barrier_vbd.hpp"
 #include "../src/cde.hpp"
 #include "../src/checker.hpp"
+#include "../src/geobandit.hpp"
 #include "../src/geom.hpp"
 #include "../src/json_io.hpp"
 
@@ -235,6 +237,163 @@ int main() {
         std::cout << "[BENCH] 400-item sheet:  2,000 evaluate_move_loss in " << ms_loss << " ms ("
                   << static_cast<int>(2000.0 / (ms_loss * 1e-3)) << " q/s, sum_loss=" << sum_loss << ")\n";
         check(ms_feas < 2000.0, "Speed: 10,000 is_feasible < 2000 ms");
+    }
+
+    // =========================================================================
+    // 5. Frieze-Group p2 (180-deg half-turn SO(2), zero mirroring) exact tests
+    // =========================================================================
+    {
+        ProblemInput prob;
+        prob.L = 2000.0; prob.W = 200.0;
+        PieceSpec rect;
+        rect.id = "LONG"; rect.quantity = 1; rect.is_circle = false;
+        // 120 x 40 rectangle centered at (0, 0) after preprocessing
+        rect.vertices = {{0, 0}, {120, 0}, {120, 40}, {0, 40}};
+        prob.pieces.push_back(rect);
+        std::vector<PieceProto> pps;
+        pps.push_back(preprocess_piece(prob.pieces[0], 0, prob.L, prob.W));
+
+        // Half-pitch dx = 100 < width 120! Illegal in p1, LEGAL in p2 if placed away from y = W/2 = 100!
+        CDE p1_cde, p2_cde;
+        p1_cde.init(pps, 100.0, 200.0, true, false, 1.002, false);
+        p2_cde.init(pps, 100.0, 200.0, true, false, 1.002, true);
+        EvalBuffer eb;
+
+        // Placed near top wall (y = 170 => y in [150, 190], half-turn image in [10, 50] => disjoint!)
+        Transform2D top_tf{50.0, 170.0, 0.0};
+        check(!p1_cde.is_feasible(0, top_tf, -1, eb), "p1 rejects 120mm piece in dx=100mm");
+        check(p2_cde.is_feasible(0, top_tf, -1, eb), "p2 ALLOWS 120mm piece in dx=100mm via top/bottom alternating lanes!");
+
+        // Placed right on the half-turn center (0, 100) => collides with OWN 180-deg image sigma_0!
+        Transform2D center_seam{0.0, 100.0, 0.0};
+        check(!p2_cde.is_feasible(0, center_seam, -1, eb), "p2 catches self-collision at half-turn center (0, W/2)");
+
+        // Add piece at (50, 170) to p2_cde; now test another piece near bottom-right (50, 30) which collides with
+        // Tile +1 half-turn image of piece 0 at (200 - 50, 200 - 170) = (150, 30) vs Tile -1 at (-50, 30)!
+        // Wait: at (50, 30), its x is [-10, 110], while Tile -1 of item 0 has x in [-110, 10] => OVERLAP on [-10, 10]!
+        p2_cde.add_item(0, top_tf);
+        Transform2D bot_collide{50.0, 30.0, 0.0};
+        check(!p2_cde.is_feasible(0, bot_collide, -1, eb), "p2 catches cross-seam collision with Tile -1/+1 half-turn neighbor");
+
+        // Verify unrolling 6 alternating p2 tiles (m=0..5) onto flat sheet has ZERO collisions!
+        CDE flat_chk;
+        flat_chk.init(pps, 2000.0, 200.0, false, false, 1.002, false);
+        bool unroll_ok = true;
+        for (int m = 0; m < 6; ++m) {
+            Transform2D tf;
+            if (m % 2 == 0) {
+                int q = m / 2;
+                tf = {top_tf.x + 2.0 * q * 100.0 + 100.0, top_tf.y, top_tf.theta};
+            } else {
+                int q = m / 2;
+                tf = {2.0 * (q + 1) * 100.0 - top_tf.x + 100.0, 200.0 - top_tf.y, wrap_angle(top_tf.theta + kPi)};
+            }
+            if (!flat_chk.is_feasible(0, tf, -1, eb)) { unroll_ok = false; break; }
+            flat_chk.add_item(0, tf);
+        }
+        check(unroll_ok, "p2 6-tile alternating SO(2) unroll has 0 collisions on flat sheet!");
+    }
+
+    // =========================================================================
+    // 6. 2D Rigid Barrier-VBD Simultaneous Compaction + Zero-Violation Proof
+    // =========================================================================
+    {
+        ProblemInput prob;
+        prob.L = 1500.0; prob.W = 300.0;
+        PieceSpec tri;
+        tri.id = "TRI"; tri.quantity = 6; tri.is_circle = false;
+        tri.vertices = {{0, 0}, {120, 0}, {40, 95}};
+        PieceSpec circ;
+        circ.id = "CIRC"; circ.quantity = 2; circ.is_circle = true;
+        circ.radius = 35.0;
+        prob.pieces.push_back(tri);
+        prob.pieces.push_back(circ);
+
+        std::vector<PieceProto> pps;
+        pps.push_back(preprocess_piece(prob.pieces[0], 0, prob.L, prob.W));
+        pps.push_back(preprocess_piece(prob.pieces[1], 1, prob.L, prob.W));
+
+        CDE vbd_cde;
+        vbd_cde.init(pps, prob.L, prob.W, false, false, 1.002, false);
+        // Place loosely spaced tilted triangles and circles across [100, 1250]
+        vbd_cde.add_item(0, {140.0, 90.0, 0.18});
+        vbd_cde.add_item(0, {320.0, 195.0, kPi - 0.14});
+        vbd_cde.add_item(0, {520.0, 95.0, 0.12});
+        vbd_cde.add_item(0, {720.0, 190.0, kPi + 0.15});
+        vbd_cde.add_item(0, {920.0, 95.0, -0.10});
+        vbd_cde.add_item(0, {1120.0, 195.0, kPi});
+        vbd_cde.add_item(1, {420.0, 240.0, 0.0});
+        vbd_cde.add_item(1, {830.0, 235.0, 0.0});
+
+        BarrierVBDConfig vcfg;
+        vcfg.num_passes = 14;
+        vcfg.d_hat_init = 3.5;
+        vcfg.d_hat_final = 0.40;
+        vcfg.time_budget_ms = 200.0;
+        auto t0 = std::chrono::steady_clock::now();
+        auto vstats = barrier_vbd_compact(vbd_cde, vcfg);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        std::cout << "[BENCH] Barrier-VBD 8-body compaction: " << vstats.initial_max_x
+                  << " -> " << vstats.final_max_x << " mm (saved "
+                  << (vstats.initial_max_x - vstats.final_max_x) << " mm in " << ms << " ms, moves="
+                  << vstats.accepted_moves << ")\n";
+        check(vstats.final_max_x < vstats.initial_max_x - 80.0, "Barrier-VBD compacts max_x by > 80 mm");
+        check(ms < 150.0, "Barrier-VBD completes fast (< 150 ms)");
+
+        // Independently verify final layout via strict official checker!
+        SolutionOutput sol;
+        for (const auto& it : vbd_cde.items) {
+            if (!it.active) continue;
+            PlacementOut po;
+            po.set_id = 0;
+            po.piece_id = prob.pieces[it.type_idx].id;
+            if (it.is_circle) {
+                po.is_circle = true;
+                po.center = {it.tf.x, it.tf.y};
+            } else {
+                po.is_circle = false;
+                po.vertices = it.verts;
+            }
+            sol.placements.push_back(std::move(po));
+        }
+        CheckResult cr = verify_solution(prob, sol, CheckOptions::official());
+        check(cr.valid && cr.errors.empty(), "Barrier-VBD output passes strict official checker (0 errors)");
+        check(cr.min_gap_observed >= 1.0 - 1e-6, "Barrier-VBD preserves min_gap >= 1.000 mm strictly");
+    }
+
+    // =========================================================================
+    // 7. GeoBandit-LNS (d-LinTS) Contextual Arm Convergence Test
+    // =========================================================================
+    {
+        struct MiniRNG {
+            uint64_t s = 0x123456789ABCDEFULL;
+            double uniform(double a, double b) {
+                s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+                double u = static_cast<double>((s * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0);
+                return a + (b - a) * u;
+            }
+        } mrng;
+
+        GeoBanditLNS bandit;
+        std::array<bool, GeoBanditLNS::kArms> all_ok = {true, true, true, true};
+        std::array<double, GeoBanditLNS::kDim> ctxA = {1, 0.9, 0.8, 0.1, 0.2, 0, 0, 0, 0.9, 0.1};
+        std::array<double, GeoBanditLNS::kDim> ctxB = {1, 0.1, 0.2, 0.9, 0.8, 1, 1, 1, 0.1, 0.9};
+
+        // Train 60 online steps: Arm 2 wins on ctxA, Arm 1 wins on ctxB
+        for (int t = 0; t < 60; ++t) {
+            bool isA = (t % 2 == 0);
+            const auto& ctx = isA ? ctxA : ctxB;
+            int a = bandit.select_arm(ctx, mrng, all_ok);
+            double r = isA ? (a == 2 ? 1.8 : 0.1) : (a == 1 ? 1.8 : 0.1);
+            bandit.update(a, ctx, r);
+        }
+        int hitsA = 0, hitsB = 0;
+        for (int t = 0; t < 30; ++t) {
+            if (bandit.select_arm(ctxA, mrng, all_ok) == 2) hitsA++;
+            if (bandit.select_arm(ctxB, mrng, all_ok) == 1) hitsB++;
+        }
+        check(hitsA >= 24 && hitsB >= 24, "GeoBandit-LNS d-LinTS learns distinct contextual best arms (>=80% acc)");
     }
 
     std::cout << "=== CDE UNIT TEST SUMMARY: PASS=" << g_pass << " FAIL=" << g_fail << " ===\n";

@@ -24,7 +24,14 @@ int main(int argc, char** argv) {
                   << " max_fit_err=" << std::scientific << res.max_fit_err
                   << " min_gap=" << std::fixed << std::setprecision(6)
                   << (std::isfinite(res.min_gap_observed) ? res.min_gap_observed : -1.0)
-                  << " errors=" << res.errors.size() << "\n";
+                  << " errors=" << res.errors.size();
+        if (res.min_gap_idx_a >= 0 && res.min_gap_idx_b >= 0) {
+            std::cout << " min_gap_pair=" << res.min_gap_idx_a << ":" << res.min_gap_idx_b
+                      << "@" << std::fixed << std::setprecision(4)
+                      << res.min_gap_pt_a.x << "," << res.min_gap_pt_a.y << "->"
+                      << res.min_gap_pt_b.x << "," << res.min_gap_pt_b.y;
+        }
+        std::cout << "\n";
         for (const auto& e : res.errors) {
             std::cout << "  ERROR: " << e << "\n";
         }
