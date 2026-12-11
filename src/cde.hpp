@@ -563,8 +563,10 @@ class CDE {
 public:
     bool periodic = false;
     bool frieze_p2 = false; // If true (with periodic=true), odd tiles undergo SO(2) 180-deg half-turn!
+    bool allow_multiperiod_winding = true; // Unlocks multi-period Venetian-blind shingling (w_x > dx)
     double L = 6000.0;      // Strip length (Flat) or half-pitch/pitch dx (Periodic)
     double W = 1500.0;
+    double max_periodic_span = 5999.0; // Physical finite-sheet span cap when periodic == true
     double g_eff = kDefaultGapEff;
     double bound_margin = 2e-5; // Strictly inside [0, L] x [0, W] for strict_solver() safety
     bool use_outer = true;
@@ -572,7 +574,8 @@ public:
     std::vector<PieceProto> protos;
     std::vector<PlacedItem> items;
     std::vector<PlacedItem> ht_items;  // Cached sigma_0(items[j]) images when frieze_p2 == true
-    std::vector<PlacedItem> obstacles; // Optional static fabric defect zones (empty in standard mode)
+    std::vector<PlacedItem> obstacles; // Optional static fabric defect zones OR frozen ghost mold pieces
+    AABB obstacles_aabb;
 
     // Flat uniform spatial hash grid (in periodic p1 mode, cell_x = L / nx is an exact divisor of L!)
     double cell_x = 180.0;
@@ -595,7 +598,20 @@ public:
         items.clear();
         ht_items.clear();
         obstacles.clear();
+        obstacles_aabb = AABB{};
         rebuild_grid();
+    }
+
+    void set_max_periodic_span(double span_cap) {
+        max_periodic_span = std::max(10.0, span_cap);
+    }
+
+    double periodic_max_width() const {
+        if (!allow_multiperiod_winding) {
+            return frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
+        }
+        const double T = frieze_p2 ? (2.0 * L) : L;
+        return std::min(max_periodic_span, 6.0 * T - g_eff);
     }
 
     void set_gap_eff(double new_g) {
@@ -603,7 +619,10 @@ public:
         g_eff = new_g;
     }
 
-    void clear_obstacles() { obstacles.clear(); }
+    void clear_obstacles() {
+        obstacles.clear();
+        obstacles_aabb = AABB{};
+    }
 
     void add_obstacle(const std::vector<Pt>& world_verts) {
         if (world_verts.size() < 3) return;
@@ -635,11 +654,23 @@ public:
             }
             ob.blocks.push_back({s, e, ba});
         }
+        obstacles_aabb.expand(ob.aabb);
+        obstacles.push_back(std::move(ob));
+    }
+
+    // Add an exact frozen ghost crystal piece (polygon OR circle) as a static mold obstacle!
+    void add_ghost_item(int type_idx, Transform2D tf, bool use_outer_geom = false) {
+        if (type_idx < 0 || type_idx >= static_cast<int>(protos.size())) return;
+        PlacedItem ob;
+        ob.id = -1 - static_cast<int>(obstacles.size());
+        ob.active = true;
+        build_item_geometry(protos[type_idx], tf, use_outer_geom, ob);
+        obstacles_aabb.expand(ob.aabb);
         obstacles.push_back(std::move(ob));
     }
 
     void set_obstacles_from_specs(const std::vector<ObstacleSpec>& specs) {
-        obstacles.clear();
+        clear_obstacles();
         for (const auto& s : specs) add_obstacle(s.vertices);
     }
 
@@ -730,16 +761,13 @@ public:
         }
     }
 
-    // Check container bounds (and periodic self-wrap width guard!)
+    // Check container bounds (and multi-period winding span cap!)
     bool inside_container(const PlacedItem& it) const {
         double m = bound_margin;
         double my = (it.aabb.height() > W - 4.0 * m) ? 0.0 : m;
         if (it.aabb.min_y < my || it.aabb.max_y > W - my) return false;
         if (periodic) {
-            // In p1, same-y copy is at +L so width <= L - g_eff.
-            // In p2, same-y copy is at +2L (and Tiles +-3 never reach Tile 0 when width <= 1.85*L)!
-            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
-            if (it.aabb.width() > max_w) return false;
+            if (it.aabb.width() > periodic_max_width()) return false;
             return true;
         } else {
             double mx = (it.aabb.width() > L - 4.0 * m) ? 0.0 : m;
@@ -756,8 +784,7 @@ public:
         if (h > W) return false;
         double my = (h > W - 4.0 * bound_margin) ? 0.0 : bound_margin;
         if (periodic) {
-            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
-            if (w > max_w) return false;
+            if (w > periodic_max_width()) return false;
         } else {
             if (w > L) return false;
         }
@@ -818,6 +845,28 @@ public:
         insert_into_grid(it);
     }
 
+    // Exact self-collision boolean check across ALL periodic images (both translational & half-turn)
+    bool has_periodic_self_collision(const PlacedItem& item, PlacedItem& ht_buf) const {
+        if (!periodic || L <= 1e-9) return false;
+        const double T = frieze_p2 ? (2.0 * L) : L;
+        const int q_self_max = static_cast<int>(std::floor((item.aabb.width() + g_eff) / T));
+        for (int q = 1; q <= q_self_max; ++q) {
+            if (evaluate_pair_collision(item, item, q * T, g_eff, false).collided) return true;
+        }
+        if (frieze_p2) {
+            build_half_turn_image(item, W, ht_buf);
+            if (item.aabb.max_y + g_eff >= ht_buf.aabb.min_y &&
+                ht_buf.aabb.max_y + g_eff >= item.aabb.min_y) {
+                const int q_lo = static_cast<int>(std::ceil((item.aabb.min_x - ht_buf.aabb.max_x - g_eff) / T));
+                const int q_hi = static_cast<int>(std::floor((item.aabb.max_x - ht_buf.aabb.min_x + g_eff) / T));
+                for (int q = q_lo; q <= q_hi; ++q) {
+                    if (evaluate_pair_collision(item, ht_buf, q * T, g_eff, false).collided) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Fast boolean feasibility check for a prospective item placement (returns true iff 0 collisions)
     bool is_feasible(int type_idx, Transform2D tf, int ignore_id, EvalBuffer& buf) const {
         tf = normalize_tf(tf);
@@ -825,31 +874,37 @@ public:
         if (periodic) canonicalize_periodic_item(buf.item);
         if (!inside_container(buf.item)) return false;
 
-        if (frieze_p2) {
-            // 1. Self-collision against own 180-deg half-turn copies in Tile -1 (sigma_0) and Tile +1 (sigma_L)
-            build_half_turn_image(buf.item, W, buf.ht_item);
-            if (evaluate_pair_collision(buf.item, buf.ht_item, 0.0, g_eff, false).collided) return false;
-            if (evaluate_pair_collision(buf.item, buf.ht_item, 2.0 * L, g_eff, false).collided) return false;
+        if (periodic && has_periodic_self_collision(buf.item, buf.ht_item)) return false;
 
-            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
-            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+        if (frieze_p2) {
+            const double T2 = 2.0 * L;
+            const AABB& a = buf.item.aabb;
             const int N = static_cast<int>(items.size());
             for (int j = 0; j < N; ++j) {
                 if (j == ignore_id || !items[j].active) continue;
-                // Tile 0 (same orientation)
-                if (evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, false).collided) return false;
-                // Tile -1 (sigma_0) and Tile +1 (sigma_L = sigma_0 + 2L)
-                if (evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, false).collided) return false;
-                if (evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, false).collided) return false;
-                // Tile -2 and Tile +2 (needed when pieces overhang across seams)
-                if (check_m2 && evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, false).collided) return false;
-                if (check_p2 && evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, false).collided) return false;
+                const AABB& b = items[j].aabb;
+                if (a.max_y + g_eff >= b.min_y && b.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - b.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - b.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        if (evaluate_pair_collision(buf.item, items[j], q * T2, g_eff, false).collided) return false;
+                    }
+                }
+                const AABB& hb = ht_items[j].aabb;
+                if (a.max_y + g_eff >= hb.min_y && hb.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - hb.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - hb.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        if (evaluate_pair_collision(buf.item, ht_items[j], q * T2, g_eff, false).collided) return false;
+                    }
+                }
             }
             return true;
         }
 
-        if (!obstacles.empty() && !periodic) {
+        if (!obstacles.empty() && !periodic && buf.item.aabb.overlaps_margin(obstacles_aabb, g_eff)) {
             for (const auto& ob : obstacles) {
+                if (!buf.item.aabb.overlaps_margin(ob.aabb, g_eff)) continue;
                 auto ci = evaluate_pair_collision(buf.item, ob, 0.0, g_eff, false);
                 if (ci.collided) return false;
             }
@@ -858,12 +913,10 @@ public:
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
         const double pad = g_eff + 1.0;
+        const AABB& a = buf.item.aabb;
 
         int gx0, gx1, gy0, gy1;
-        compute_cell_range(buf.item.aabb, pad, gx0, gx1, gy0, gy1);
-
-        const int shift_lo = periodic ? -1 : 0;
-        const int shift_hi = periodic ? 1 : 0;
+        compute_cell_range(a, pad, gx0, gx1, gy0, gy1);
 
         for (int cy = gy0; cy <= gy1; ++cy) {
             for (int cx_raw = gx0; cx_raw <= gx1; ++cx_raw) {
@@ -874,10 +927,16 @@ public:
                     buf.seen[j] = st;
                     const PlacedItem& other = items[j];
                     if (!other.active) continue;
+                    if (a.max_y + g_eff < other.aabb.min_y || other.aabb.max_y + g_eff < a.min_y) continue;
 
-                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
-                        auto ci = evaluate_pair_collision(buf.item, other, sh * L, g_eff, false);
-                        if (ci.collided) return false;
+                    if (periodic) {
+                        const int q_lo = static_cast<int>(std::ceil((a.min_x - other.aabb.max_x - g_eff) / L));
+                        const int q_hi = static_cast<int>(std::floor((a.max_x - other.aabb.min_x + g_eff) / L));
+                        for (int q = q_lo; q <= q_hi; ++q) {
+                            if (evaluate_pair_collision(buf.item, other, q * L, g_eff, false).collided) return false;
+                        }
+                    } else {
+                        if (evaluate_pair_collision(buf.item, other, 0.0, g_eff, false).collided) return false;
                     }
                 }
             }
@@ -885,14 +944,16 @@ public:
         return true;
     }
 
-    // Evaluate static obstacle collision severity for an item (returns 0 if obstacle-free)
+    // Evaluate static obstacle / frozen ghost mold collision severity for an item
     double query_obstacle_loss(
         const PlacedItem& item,
         std::vector<CollisionInfo>* obs_hits = nullptr) const {
         if (obs_hits) obs_hits->clear();
         if (obstacles.empty() || periodic) return 0.0;
+        if (!item.aabb.overlaps_margin(obstacles_aabb, g_eff)) return 0.0;
         double loss = 0.0;
         for (const auto& ob : obstacles) {
+            if (!item.aabb.overlaps_margin(ob.aabb, g_eff)) continue;
             auto ci = evaluate_pair_collision(item, ob, 0.0, g_eff, true);
             if (ci.collided) {
                 loss += ci.severity;
@@ -902,22 +963,44 @@ public:
         return loss;
     }
 
-    // Evaluate Frieze-p2 self-seam collision severity (item against its own 180-deg images)
-    double query_p2_self_loss(
+    // Evaluate exact periodic self-collision severity (both p1 translational & p2 half-turn self-images!)
+    double query_periodic_self_loss(
         const PlacedItem& item, PlacedItem& ht_buf,
         std::vector<CollisionInfo>* self_hits = nullptr) const {
         if (self_hits) self_hits->clear();
-        if (!frieze_p2) return 0.0;
-        build_half_turn_image(item, W, ht_buf);
+        if (!periodic || L <= 1e-9) return 0.0;
         double loss = 0.0;
-        for (double sh : {0.0, 2.0 * L}) {
-            auto ci = evaluate_pair_collision(item, ht_buf, sh, g_eff, true);
+        const double T = frieze_p2 ? (2.0 * L) : L;
+        const int q_self_max = static_cast<int>(std::floor((item.aabb.width() + g_eff) / T));
+        for (int q = 1; q <= q_self_max; ++q) {
+            auto ci = evaluate_pair_collision(item, item, q * T, g_eff, true);
             if (ci.collided) {
                 loss += ci.severity;
                 if (self_hits) self_hits->push_back(ci);
             }
         }
+        if (frieze_p2) {
+            build_half_turn_image(item, W, ht_buf);
+            if (item.aabb.max_y + g_eff >= ht_buf.aabb.min_y &&
+                ht_buf.aabb.max_y + g_eff >= item.aabb.min_y) {
+                const int q_lo = static_cast<int>(std::ceil((item.aabb.min_x - ht_buf.aabb.max_x - g_eff) / T));
+                const int q_hi = static_cast<int>(std::floor((item.aabb.max_x - ht_buf.aabb.min_x + g_eff) / T));
+                for (int q = q_lo; q <= q_hi; ++q) {
+                    auto ci = evaluate_pair_collision(item, ht_buf, q * T, g_eff, true);
+                    if (ci.collided) {
+                        loss += ci.severity;
+                        if (self_hits) self_hits->push_back(ci);
+                    }
+                }
+            }
+        }
         return loss;
+    }
+
+    double query_p2_self_loss(
+        const PlacedItem& item, PlacedItem& ht_buf,
+        std::vector<CollisionInfo>* self_hits = nullptr) const {
+        return query_periodic_self_loss(item, ht_buf, self_hits);
     }
 
     // Collect all colliding neighbors + severity + SE(2) gap normal for a prospective placement
@@ -935,8 +1018,8 @@ public:
         if (periodic) canonicalize_periodic_item(buf.item);
 
         if (frieze_p2) {
-            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
-            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+            const double T2 = 2.0 * L;
+            const AABB& a = buf.item.aabb;
             const int N = static_cast<int>(items.size());
             for (int j = 0; j < N; ++j) {
                 if (j == ignore_id || !items[j].active) continue;
@@ -944,11 +1027,22 @@ public:
                 auto upd = [&](const CollisionInfo& ci) {
                     if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
                 };
-                upd(evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, true));
-                upd(evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, true));
-                upd(evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, true));
-                if (check_m2) upd(evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, true));
-                if (check_p2) upd(evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, true));
+                const AABB& b = items[j].aabb;
+                if (a.max_y + g_eff >= b.min_y && b.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - b.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - b.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        upd(evaluate_pair_collision(buf.item, items[j], q * T2, g_eff, true));
+                    }
+                }
+                const AABB& hb = ht_items[j].aabb;
+                if (a.max_y + g_eff >= hb.min_y && hb.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - hb.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - hb.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        upd(evaluate_pair_collision(buf.item, ht_items[j], q * T2, g_eff, true));
+                    }
+                }
                 if (worst.collided) hits_out.push_back({j, worst});
             }
             return;
@@ -957,12 +1051,10 @@ public:
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
         const double pad = g_eff + 1.0;
+        const AABB& a = buf.item.aabb;
 
         int gx0, gx1, gy0, gy1;
-        compute_cell_range(buf.item.aabb, pad, gx0, gx1, gy0, gy1);
-
-        const int shift_lo = periodic ? -1 : 0;
-        const int shift_hi = periodic ? 1 : 0;
+        compute_cell_range(a, pad, gx0, gx1, gy0, gy1);
 
         for (int cy = gy0; cy <= gy1; ++cy) {
             for (int cx_raw = gx0; cx_raw <= gx1; ++cx_raw) {
@@ -973,13 +1065,18 @@ public:
                     buf.seen[j] = st;
                     const PlacedItem& other = items[j];
                     if (!other.active) continue;
+                    if (a.max_y + g_eff < other.aabb.min_y || other.aabb.max_y + g_eff < a.min_y) continue;
 
                     CollisionInfo worst;
-                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
-                        auto ci = evaluate_pair_collision(buf.item, other, sh * L, g_eff, true);
-                        if (ci.collided && (!worst.collided || ci.severity > worst.severity)) {
-                            worst = ci;
+                    if (periodic) {
+                        const int q_lo = static_cast<int>(std::ceil((a.min_x - other.aabb.max_x - g_eff) / L));
+                        const int q_hi = static_cast<int>(std::floor((a.max_x - other.aabb.min_x + g_eff) / L));
+                        for (int q = q_lo; q <= q_hi; ++q) {
+                            auto ci = evaluate_pair_collision(buf.item, other, q * L, g_eff, true);
+                            if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
                         }
+                    } else {
+                        worst = evaluate_pair_collision(buf.item, other, 0.0, g_eff, true);
                     }
                     if (worst.collided) {
                         hits_out.push_back({j, worst});
@@ -989,7 +1086,7 @@ public:
         }
     }
 
-    // Collect all active items whose AABB lies within `radius` of item `id`'s AABB (for Windowed GLS!)
+    // Collect all active items whose periodic/flat AABB lies within `radius` of item `id`'s AABB
     void query_neighbors_within_radius(
         int id, double radius, EvalBuffer& buf, std::vector<int>& out) const {
         out.clear();
@@ -997,14 +1094,22 @@ public:
         const AABB& a = items[id].aabb;
 
         if (frieze_p2) {
+            const double T2 = 2.0 * L;
             const int N = static_cast<int>(items.size());
             for (int j = 0; j < N; ++j) {
                 if (j == id || !items[j].active) continue;
-                if (a.overlaps_margin(items[j].aabb, radius)) { out.push_back(j); continue; }
-                if (a.overlaps_margin(ht_items[j].aabb, radius)) { out.push_back(j); continue; }
-                AABB htp = ht_items[j].aabb;
-                htp.min_x += 2.0 * L; htp.max_x += 2.0 * L;
-                if (a.overlaps_margin(htp, radius)) { out.push_back(j); continue; }
+                const AABB& b = items[j].aabb;
+                if (a.max_y + radius >= b.min_y && b.max_y + radius >= a.min_y) {
+                    int q_lo = static_cast<int>(std::ceil((a.min_x - b.max_x - radius) / T2));
+                    int q_hi = static_cast<int>(std::floor((a.max_x - b.min_x + radius) / T2));
+                    if (q_lo <= q_hi) { out.push_back(j); continue; }
+                }
+                const AABB& hb = ht_items[j].aabb;
+                if (a.max_y + radius >= hb.min_y && hb.max_y + radius >= a.min_y) {
+                    int q_lo = static_cast<int>(std::ceil((a.min_x - hb.max_x - radius) / T2));
+                    int q_hi = static_cast<int>(std::floor((a.max_x - hb.min_x + radius) / T2));
+                    if (q_lo <= q_hi) { out.push_back(j); continue; }
+                }
             }
             return;
         }
@@ -1013,9 +1118,6 @@ public:
         const uint32_t st = ++buf.stamp;
         int gx0, gx1, gy0, gy1;
         compute_cell_range(a, radius + 1.0, gx0, gx1, gy0, gy1);
-
-        const int shift_lo = periodic ? -1 : 0;
-        const int shift_hi = periodic ? 1 : 0;
 
         for (int cy = gy0; cy <= gy1; ++cy) {
             for (int cx_raw = gx0; cx_raw <= gx1; ++cx_raw) {
@@ -1026,14 +1128,13 @@ public:
                     buf.seen[j] = st;
                     const PlacedItem& other = items[j];
                     if (!other.active) continue;
-                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
-                        AABB ob = other.aabb;
-                        ob.min_x += sh * L;
-                        ob.max_x += sh * L;
-                        if (a.overlaps_margin(ob, radius)) {
-                            out.push_back(j);
-                            break;
-                        }
+                    if (a.max_y + radius < other.aabb.min_y || other.aabb.max_y + radius < a.min_y) continue;
+                    if (periodic) {
+                        int q_lo = static_cast<int>(std::ceil((a.min_x - other.aabb.max_x - radius) / L));
+                        int q_hi = static_cast<int>(std::floor((a.max_x - other.aabb.min_x + radius) / L));
+                        if (q_lo <= q_hi) out.push_back(j);
+                    } else {
+                        if (a.overlaps_margin(other.aabb, radius)) out.push_back(j);
                     }
                 }
             }
@@ -1058,9 +1159,8 @@ public:
         if (out_hits) out_hits->clear();
         const bool can_abort = (!out_hits && std::isfinite(upper_bound));
 
-        if (frieze_p2) {
-            // 1. Self-seam collision against sigma_0 and sigma_L images (weighted by diagonal pair_weights[id,id])
-            double self_sev = query_p2_self_loss(buf.item, buf.ht_item, nullptr);
+        if (periodic) {
+            double self_sev = query_periodic_self_loss(buf.item, buf.ht_item, nullptr);
             if (self_sev > 0.0) {
                 double sw = pair_weights.empty()
                                 ? 2.5
@@ -1072,9 +1172,11 @@ public:
                     return w_loss;
                 }
             }
+        }
 
-            const bool check_m2 = (buf.item.aabb.min_x < g_eff);
-            const bool check_p2 = (buf.item.aabb.max_x > L - g_eff);
+        if (frieze_p2) {
+            const double T2 = 2.0 * L;
+            const AABB& a = buf.item.aabb;
             const int N = static_cast<int>(items.size());
             for (int j = 0; j < N; ++j) {
                 if (j == id || !items[j].active) continue;
@@ -1082,11 +1184,22 @@ public:
                 auto upd = [&](const CollisionInfo& ci) {
                     if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
                 };
-                upd(evaluate_pair_collision(buf.item, items[j], 0.0, g_eff, true));
-                upd(evaluate_pair_collision(buf.item, ht_items[j], 0.0, g_eff, true));
-                upd(evaluate_pair_collision(buf.item, ht_items[j], 2.0 * L, g_eff, true));
-                if (check_m2) upd(evaluate_pair_collision(buf.item, items[j], -2.0 * L, g_eff, true));
-                if (check_p2) upd(evaluate_pair_collision(buf.item, items[j], 2.0 * L, g_eff, true));
+                const AABB& b = items[j].aabb;
+                if (a.max_y + g_eff >= b.min_y && b.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - b.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - b.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        upd(evaluate_pair_collision(buf.item, items[j], q * T2, g_eff, true));
+                    }
+                }
+                const AABB& hb = ht_items[j].aabb;
+                if (a.max_y + g_eff >= hb.min_y && hb.max_y + g_eff >= a.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((a.min_x - hb.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((a.max_x - hb.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        upd(evaluate_pair_collision(buf.item, ht_items[j], q * T2, g_eff, true));
+                    }
+                }
                 if (worst.collided) {
                     double w = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
                     w_loss += w * worst.severity;
@@ -1105,14 +1218,12 @@ public:
         ensure_seen(buf);
         const uint32_t st = ++buf.stamp;
         const double pad = g_eff + 1.0;
+        const AABB& a = buf.item.aabb;
 
         int gx0, gx1, gy0, gy1;
-        compute_cell_range(buf.item.aabb, pad, gx0, gx1, gy0, gy1);
+        compute_cell_range(a, pad, gx0, gx1, gy0, gy1);
 
-        const int shift_lo = periodic ? -1 : 0;
-        const int shift_hi = periodic ? 1 : 0;
-
-        if (!obstacles.empty() && !periodic) {
+        if (!obstacles.empty() && !periodic && a.overlaps_margin(obstacles_aabb, g_eff)) {
             double obs_sev = query_obstacle_loss(buf.item, nullptr);
             if (obs_sev > 0.0) {
                 w_loss += 6.0 * obs_sev;
@@ -1133,13 +1244,18 @@ public:
                     buf.seen[j] = st;
                     const PlacedItem& other = items[j];
                     if (!other.active) continue;
+                    if (a.max_y + g_eff < other.aabb.min_y || other.aabb.max_y + g_eff < a.min_y) continue;
 
                     CollisionInfo worst;
-                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
-                        auto ci = evaluate_pair_collision(buf.item, other, sh * L, g_eff, true);
-                        if (ci.collided && (!worst.collided || ci.severity > worst.severity)) {
-                            worst = ci;
+                    if (periodic) {
+                        const int q_lo = static_cast<int>(std::ceil((a.min_x - other.aabb.max_x - g_eff) / L));
+                        const int q_hi = static_cast<int>(std::floor((a.max_x - other.aabb.min_x + g_eff) / L));
+                        for (int q = q_lo; q <= q_hi; ++q) {
+                            auto ci = evaluate_pair_collision(buf.item, other, q * L, g_eff, true);
+                            if (ci.collided && (!worst.collided || ci.severity > worst.severity)) worst = ci;
                         }
+                    } else {
+                        worst = evaluate_pair_collision(buf.item, other, 0.0, g_eff, true);
                     }
                     if (worst.collided) {
                         double w = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
@@ -1158,7 +1274,7 @@ public:
         return w_loss;
     }
 
-    // Ultra-fast smooth surrogate-disk loss (clamps flush to walls via 12-v hull, supports upper_bound early-abort!)
+    // Ultra-fast smooth surrogate-disk loss (clamps flush to walls via hull, supports upper_bound early-abort!)
     double evaluate_move_surrogate_loss(
         int id, Transform2D& tf, EvalBuffer& buf,
         const std::vector<double>& pair_weights, int stride,
@@ -1191,8 +1307,7 @@ public:
         }
 
         if (periodic) {
-            double max_w = frieze_p2 ? (1.85 * L - g_eff) : (L - g_eff);
-            if (w > max_w) return std::numeric_limits<double>::infinity();
+            if (w > periodic_max_width()) return std::numeric_limits<double>::infinity();
             if (L > 1e-9) {
                 if (!frieze_p2) {
                     double cx = 0.5 * (aabb.min_x + aabb.max_x);
@@ -1243,40 +1358,58 @@ public:
         double w_loss = 0.0;
         const bool can_abort = std::isfinite(upper_bound);
 
-        if (frieze_p2) {
-            const float fW = static_cast<float>(W);
-            buf.ht_item.soa.n = nd;
-            for (int k = 0; k < nd; ++k) {
-                buf.ht_item.soa.x[k] = -buf.item.soa.x[k];
-                buf.ht_item.soa.y[k] = fW - buf.item.soa.y[k];
-                buf.ht_item.soa.r[k] = buf.item.soa.r[k];
+        if (periodic && L > 1e-9) {
+            const double T = frieze_p2 ? (2.0 * L) : L;
+            const double sw = pair_weights.empty()
+                                  ? 2.5
+                                  : std::max(2.5, pair_weights[static_cast<size_t>(id) * stride + id]);
+            const int q_self_max = static_cast<int>(std::floor((w + g_eff) / T));
+            for (int q = 1; q <= q_self_max; ++q) {
+                w_loss += sw * compute_sparrow_disk_severity(buf.item, buf.item, q * T, g_eff);
             }
-            buf.ht_item.diameter = buf.item.diameter;
-            buf.ht_item.shape_penalty = buf.item.shape_penalty;
-            AABB hta = {-aabb.max_x, W - aabb.max_y, -aabb.min_x, W - aabb.min_y};
-            if (aabb.overlaps_margin(hta, g_eff)) {
-                w_loss += 2.5 * compute_sparrow_disk_severity(buf.item, buf.ht_item, 0.0, g_eff);
-            }
-            AABB hta2 = {hta.min_x + 2.0 * L, hta.min_y, hta.max_x + 2.0 * L, hta.max_y};
-            if (aabb.overlaps_margin(hta2, g_eff)) {
-                w_loss += 2.5 * compute_sparrow_disk_severity(buf.item, buf.ht_item, 2.0 * L, g_eff);
+            if (frieze_p2) {
+                const float fW = static_cast<float>(W);
+                buf.ht_item.soa.n = nd;
+                for (int k = 0; k < nd; ++k) {
+                    buf.ht_item.soa.x[k] = -buf.item.soa.x[k];
+                    buf.ht_item.soa.y[k] = fW - buf.item.soa.y[k];
+                    buf.ht_item.soa.r[k] = buf.item.soa.r[k];
+                }
+                buf.ht_item.diameter = buf.item.diameter;
+                buf.ht_item.shape_penalty = buf.item.shape_penalty;
+                AABB hta = {-aabb.max_x, W - aabb.max_y, -aabb.min_x, W - aabb.min_y};
+                if (aabb.max_y + g_eff >= hta.min_y && hta.max_y + g_eff >= aabb.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((aabb.min_x - hta.max_x - g_eff) / T));
+                    const int q_hi = static_cast<int>(std::floor((aabb.max_x - hta.min_x + g_eff) / T));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        w_loss += sw * compute_sparrow_disk_severity(buf.item, buf.ht_item, q * T, g_eff);
+                    }
+                }
             }
             if (can_abort && w_loss > upper_bound) return w_loss;
+        }
 
+        if (frieze_p2) {
+            const double T2 = 2.0 * L;
             const int N = static_cast<int>(items.size());
             for (int j = 0; j < N; ++j) {
                 if (j == id || !items[j].active) continue;
                 double best_s = 0.0;
-                if (aabb.overlaps_margin(items[j].aabb, g_eff)) {
-                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, items[j], 0.0, g_eff));
+                const AABB& b = items[j].aabb;
+                if (aabb.max_y + g_eff >= b.min_y && b.max_y + g_eff >= aabb.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((aabb.min_x - b.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((aabb.max_x - b.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, items[j], q * T2, g_eff));
+                    }
                 }
-                if (aabb.overlaps_margin(ht_items[j].aabb, g_eff)) {
-                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, ht_items[j], 0.0, g_eff));
-                }
-                AABB ob2 = ht_items[j].aabb;
-                ob2.min_x += 2.0 * L; ob2.max_x += 2.0 * L;
-                if (aabb.overlaps_margin(ob2, g_eff)) {
-                    best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, ht_items[j], 2.0 * L, g_eff));
+                const AABB& hb = ht_items[j].aabb;
+                if (aabb.max_y + g_eff >= hb.min_y && hb.max_y + g_eff >= aabb.min_y) {
+                    const int q_lo = static_cast<int>(std::ceil((aabb.min_x - hb.max_x - g_eff) / T2));
+                    const int q_hi = static_cast<int>(std::floor((aabb.max_x - hb.min_x + g_eff) / T2));
+                    for (int q = q_lo; q <= q_hi; ++q) {
+                        best_s = std::max(best_s, compute_sparrow_disk_severity(buf.item, ht_items[j], q * T2, g_eff));
+                    }
                 }
                 if (best_s > 0.0) {
                     double pw = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];
@@ -1293,10 +1426,7 @@ public:
         int gx0, gx1, gy0, gy1;
         compute_cell_range(aabb, pad, gx0, gx1, gy0, gy1);
 
-        const int shift_lo = periodic ? -1 : 0;
-        const int shift_hi = periodic ? 1 : 0;
-
-        if (!obstacles.empty() && !periodic) {
+        if (!obstacles.empty() && !periodic && aabb.overlaps_margin(obstacles_aabb, g_eff)) {
             for (const auto& ob : obstacles) {
                 if (!aabb.overlaps_margin(ob.aabb, g_eff)) continue;
                 w_loss += 6.0 * compute_sparrow_disk_severity(buf.item, ob, 0.0, g_eff);
@@ -1313,15 +1443,20 @@ public:
                     buf.seen[j] = st;
                     const PlacedItem& other = items[j];
                     if (!other.active) continue;
+                    if (aabb.max_y + g_eff < other.aabb.min_y || other.aabb.max_y + g_eff < aabb.min_y) continue;
 
                     double best_s = 0.0;
-                    for (int sh = shift_lo; sh <= shift_hi; ++sh) {
-                        AABB ob = other.aabb;
-                        ob.min_x += sh * L;
-                        ob.max_x += sh * L;
-                        if (!aabb.overlaps_margin(ob, g_eff)) continue;
-                        double sev = compute_sparrow_disk_severity(buf.item, other, sh * L, g_eff);
-                        if (sev > best_s) best_s = sev;
+                    if (periodic) {
+                        const int q_lo = static_cast<int>(std::ceil((aabb.min_x - other.aabb.max_x - g_eff) / L));
+                        const int q_hi = static_cast<int>(std::floor((aabb.max_x - other.aabb.min_x + g_eff) / L));
+                        for (int q = q_lo; q <= q_hi; ++q) {
+                            double sev = compute_sparrow_disk_severity(buf.item, other, q * L, g_eff);
+                            if (sev > best_s) best_s = sev;
+                        }
+                    } else {
+                        if (aabb.overlaps_margin(other.aabb, g_eff)) {
+                            best_s = compute_sparrow_disk_severity(buf.item, other, 0.0, g_eff);
+                        }
                     }
                     if (best_s > 0.0) {
                         double pw = pair_weights.empty() ? 1.0 : pair_weights[static_cast<size_t>(id) * stride + j];

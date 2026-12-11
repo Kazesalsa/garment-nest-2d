@@ -128,9 +128,9 @@ def parse_checker_line(line: str):
 
 
 def run_one(args):
-    json_path, out_dir, time_limit, mode, seed, solver_threads, no_ml = args
+    json_path, out_dir, time_limit, mode, ablation, seed, solver_threads, no_ml = args
     name = json_path.stem
-    suffix = f"{mode}_t{solver_threads}" + ("_noml" if no_ml else "")
+    suffix = f"{mode}" + (f"_{ablation}" if ablation else "") + f"_t{solver_threads}" + ("_noml" if no_ml else "")
     out_path = out_dir / f"{name}_{suffix}.json"
     L, W, a_set, n_inst, n_naive, n_tight = compute_bounds(json_path)
 
@@ -148,6 +148,8 @@ def run_one(args):
         str(solver_threads),
         "--verbose",
     ]
+    if ablation:
+        cmd.extend(["--ablation", ablation])
     if no_ml:
         cmd.append("--no-ml")
 
@@ -172,7 +174,7 @@ def run_one(args):
     parsed = parse_checker_line(chk.stdout.strip())
     return {
         "file": name,
-        "mode": mode,
+        "mode": ablation if ablation else mode,
         "n_inst": n_inst,
         "n_naive": n_naive,
         "n_tight": n_tight,
@@ -194,7 +196,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default="smoke", choices=["stress", "ood", "smoke", "stratified50"])
     ap.add_argument("--time", type=float, default=15.0)
-    ap.add_argument("--mode", default="auto", choices=["auto", "flat", "periodic", "baseline"])
+    ap.add_argument("--mode", default="auto", choices=["auto", "flat", "periodic", "p2", "baseline"])
+    ap.add_argument("--ablation", default="", choices=["", "A0", "A1", "A2", "A3", "A4"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--threads", type=int, default=4)
@@ -208,9 +211,10 @@ def main():
 
     print(
         f"=== BENCHMARK suite={args.suite} ({len(files)} files) mode={args.mode} "
-        f"time={args.time}s workers={args.workers} threads={args.threads} ml={not args.no_ml} ==="
+        f"ablation={args.ablation or 'full'} time={args.time}s workers={args.workers} "
+        f"threads={args.threads} ml={not args.no_ml} ==="
     )
-    tasks = [(p, out_dir, args.time, args.mode, args.seed, args.threads, args.no_ml) for p in files]
+    tasks = [(p, out_dir, args.time, args.mode, args.ablation, args.seed, args.threads, args.no_ml) for p in files]
 
     results = []
     if args.workers <= 1:

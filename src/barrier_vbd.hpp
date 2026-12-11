@@ -173,7 +173,11 @@ inline void collect_pair_contacts(
         double best_d2 = (circ.radius + d_act) * (circ.radius + d_act);
         Pt best_q{0.0, 0.0};
         bool found = false;
-        for (const auto& blk : poly.blocks) {
+        const EdgeBlock single_poly_blk{0, nv, poly.aabb};
+        const EdgeBlock* p_blks = poly.blocks.empty() ? &single_poly_blk : poly.blocks.data();
+        const size_t n_p_blks = poly.blocks.empty() ? 1 : poly.blocks.size();
+        for (size_t bi = 0; bi < n_p_blks; ++bi) {
+            const auto& blk = p_blks[bi];
             if (!aabb_overlap_inflated(ca, blk.aabb, d_act)) continue;
             for (int k = blk.start; k < blk.end; ++k) {
                 Pt q;
@@ -210,6 +214,7 @@ inline void collect_pair_contacts(
     const double d_act2 = d_act * d_act;
     const int na = static_cast<int>(a.verts.size());
     const int nb = static_cast<int>(b.verts.size());
+    if (na < 3 || nb < 3) return;
 
     bool has0 = false, has1 = false;
     double best_d2_0 = d_act2;
@@ -217,9 +222,18 @@ inline void collect_pair_contacts(
     double best_d2_1 = d_act2;
     Pt best_pa1{0.0, 0.0}, best_pb1{0.0, 0.0};
 
-    for (const auto& ba : a.blocks) {
+    const EdgeBlock single_a_blk{0, na, a.aabb};
+    const EdgeBlock single_b_blk{0, nb, b.aabb};
+    const EdgeBlock* a_blks = a.blocks.empty() ? &single_a_blk : a.blocks.data();
+    const size_t n_a_blks = a.blocks.empty() ? 1 : a.blocks.size();
+    const EdgeBlock* b_blks = b.blocks.empty() ? &single_b_blk : b.blocks.data();
+    const size_t n_b_blks = b.blocks.empty() ? 1 : b.blocks.size();
+
+    for (size_t iba = 0; iba < n_a_blks; ++iba) {
+        const auto& ba = a_blks[iba];
         if (!aabb_overlap_inflated(ba.aabb, b.aabb, d_act)) continue;
-        for (const auto& bb : b.blocks) {
+        for (size_t ibb = 0; ibb < n_b_blks; ++ibb) {
+            const auto& bb = b_blks[ibb];
             if (!aabb_overlap_inflated(ba.aabb, bb.aabb, d_act)) continue;
             for (int ia = ba.start; ia < ba.end; ++ia) {
                 Pt a0 = a.verts[ia];

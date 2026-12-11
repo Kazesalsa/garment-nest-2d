@@ -59,10 +59,16 @@ struct Timer {
 struct SolverConfig {
     double time_limit = 112.0;
     uint64_t seed = 42;
-    std::string mode = "auto"; // "auto", "flat", "periodic", "baseline"
+    std::string mode = "auto"; // "auto", "flat", "periodic", "p2", "baseline"
+    std::string ablation = ""; // Optional "A0", "A1", "A2", "A3", "A4"
     int threads = 0;           // 0 = auto min(4, hardware_concurrency)
     int force_k = 0;           // Optional forced periodic k for labeling/ablation
     bool use_ml = true;
+    bool enable_multiperiod = true;
+    bool enable_p2 = true;
+    bool enable_cascade = true;
+    bool enable_pocket_teleport = true;
+    bool enable_mold_cap = true;
     bool dump_features = false;
     bool progress = false;
     bool verbose = false;
@@ -98,6 +104,7 @@ struct SharedState {
     BestSolution best;
     std::atomic<int> best_n{0};
     std::atomic<uint64_t> pool_version{0};
+    int n_tight_ub = 999999;
     BestPeriodicTile best_tile;
     std::vector<BestPeriodicTile> tiles_by_k; // Diverse pool: top 2 distinct tiles per (k_sets, is_p2)
     bool progress = false;
@@ -330,7 +337,7 @@ AABB rotated_local_aabb(const PieceProto& pp, double theta, bool use_outer) {
 // ============================================================================
 // Fast 0-Collision Left-Gravity Compaction Sweep (squeezes slack leftward in <25ms!)
 // ============================================================================
-double compact_left_feasible(CDE& cde, int passes = 2) {
+double compact_left_feasible(CDE& cde, int passes = 2, const Timer* timer = nullptr) {
     if (cde.periodic) return cde.L;
     EvalBuffer buf;
     const int N = static_cast<int>(cde.items.size());
@@ -367,12 +374,15 @@ double compact_left_feasible(CDE& cde, int passes = 2) {
         return tf;
     };
 
+    int step_cnt = 0;
     for (int p = 0; p < passes; ++p) {
+        if (timer && timer->past_reserve(0.35)) break;
         std::sort(order.begin(), order.end(), [&](int a, int b) {
             return cde.items[a].aabb.min_x < cde.items[b].aabb.min_x;
         });
         double total_shift = 0.0;
         for (int id : order) {
+            if (((++step_cnt) & 15) == 0 && timer && timer->past_reserve(0.35)) break;
             Transform2D orig = cde.items[id].tf;
             double max_shift = std::max(0.0, cde.items[id].aabb.min_x - cde.bound_margin);
             if (max_shift < 0.05) continue;
@@ -605,157 +615,190 @@ std::vector<PocketClusterProto> precompute_pocket_clusters(
         double conc_area = std::max(0.0, host.hull_area - host.area);
         if (conc_area < 2000.0) continue;
 
-        double th_h = wrap_angle(host.calipers.obb_angle);
-        if (!angle_in_intervals(th_h, host.valid_angles)) continue;
-
-        PlacedItem itemH;
-        build_item_geometry(host, {0.0, 0.0, th_h}, true, itemH);
-        AABB boxH = itemH.aabb;
-        double boxH_area = std::max(1.0, boxH.width() * boxH.height());
-
-        // Build rotated convex hull of host to identify true concavity interior probe points
-        std::vector<Pt> hullH;
-        hullH.reserve(host.hull_verts.size());
-        double ch = std::cos(th_h), sh = std::sin(th_h);
-        for (const Pt& v : host.hull_verts) {
-            hullH.push_back({ch * v.x - sh * v.y, sh * v.x + ch * v.y});
-        }
-
-        // Sample interior concavity pocket probes (inside ConvHull(H) AND outside H)
-        struct Probe { Pt p; double clearance; };
-        std::vector<Probe> probes;
-        const int GX = 13, GY = 13;
-        for (int ix = 1; ix < GX; ++ix) {
-            double x = boxH.min_x + (boxH.width() * ix) / GX;
-            for (int iy = 1; iy < GY; ++iy) {
-                double y = boxH.min_y + (boxH.height() * iy) / GY;
-                Pt pt{x, y};
-                if (point_in_polygon(pt, hullH) != 0 && point_in_polygon(pt, itemH.verts) == 0) {
-                    double min_d2 = std::numeric_limits<double>::infinity();
-                    const size_t nv = itemH.verts.size();
-                    for (size_t e = 0; e < nv; ++e) {
-                        double d2 = point_segment_dist2(pt, itemH.verts[e], itemH.verts[(e + 1 == nv) ? 0 : (e + 1)]);
-                        if (d2 < min_d2) min_d2 = d2;
-                    }
-                    probes.push_back({pt, std::sqrt(min_d2)});
-                }
+        std::vector<double> host_thetas;
+        double th0 = wrap_angle(host.calipers.obb_angle);
+        if (angle_in_intervals(th0, host.valid_angles)) host_thetas.push_back(th0);
+        if (!host.calipers.top_hull_edge_angles.empty()) {
+            double th1 = wrap_angle(host.calipers.top_hull_edge_angles[0]);
+            if (angle_in_intervals(th1, host.valid_angles)) {
+                bool distinct_mod90 = host_thetas.empty() ||
+                                      std::fabs(std::sin(2.0 * (th1 - host_thetas[0]))) > 0.12;
+                if (distinct_mod90) host_thetas.push_back(th1);
             }
         }
-        if (probes.empty()) continue;
-        std::sort(probes.begin(), probes.end(), [](const Probe& a, const Probe& b) {
-            return a.clearance > b.clearance;
-        });
-        if (probes.size() > 14) probes.resize(14);
+        if (host_thetas.empty()) continue;
 
-        for (int gi = 0; gi < T; ++gi) {
-            if (gi == hi) continue;
-            const auto& guest = protos[gi];
-            if (guest.quantity <= 0 || guest.valid_angles.empty()) continue;
-            if (guest.area > 0.70 * conc_area || guest.area > 0.95 * host.area) continue;
+        for (double th_h : host_thetas) {
+            PlacedItem itemH;
+            build_item_geometry(host, {0.0, 0.0, th_h}, true, itemH);
+            AABB boxH = itemH.aabb;
+            double boxH_area = std::max(1.0, boxH.width() * boxH.height());
 
-            PlacedItem itemG;
-            double best_box_area = std::numeric_limits<double>::infinity();
-            Pt best_pos{0.0, 0.0};
-            double best_th_g = 0.0;
-            bool found = false;
-
-            std::vector<double> g_angles;
-            if (guest.is_circle) {
-                g_angles.push_back(0.0);
-            } else {
-                for (int ak = 0; ak < 8; ++ak) {
-                    double ang = wrap_angle(guest.calipers.obb_angle + ak * (kPi * 0.25));
-                    if (angle_in_intervals(ang, guest.valid_angles)) g_angles.push_back(ang);
-                }
+            std::vector<Pt> hullH;
+            hullH.reserve(host.hull_verts.size());
+            double ch = std::cos(th_h), sh = std::sin(th_h);
+            for (const Pt& v : host.hull_verts) {
+                hullH.push_back({ch * v.x - sh * v.y, sh * v.x + ch * v.y});
             }
 
-            for (const auto& pr : probes) {
-                for (double ang : g_angles) {
-                    build_item_geometry(guest, {pr.p.x, pr.p.y, ang}, true, itemG);
-                    auto ci = evaluate_pair_collision(itemH, itemG, 0.0, g_eff, false);
-                    if (ci.collided) continue;
-                    AABB comb = boxH;
-                    comb.expand(itemG.aabb);
-                    double ca = comb.width() * comb.height();
-                    if (ca < best_box_area) {
-                        best_box_area = ca;
-                        best_pos = pr.p;
-                        best_th_g = ang;
-                        found = true;
+            struct Probe { Pt p; double clearance; };
+            std::vector<Probe> probes;
+            for (const auto& anc : host.pocket_anchors) {
+                Pt rp{ch * anc.pos.x - sh * anc.pos.y, sh * anc.pos.x + ch * anc.pos.y};
+                probes.push_back({rp, anc.radius + 5.0});
+            }
+            const int GX = 13, GY = 13;
+            for (int ix = 1; ix < GX; ++ix) {
+                double x = boxH.min_x + (boxH.width() * ix) / GX;
+                for (int iy = 1; iy < GY; ++iy) {
+                    double y = boxH.min_y + (boxH.height() * iy) / GY;
+                    Pt pt{x, y};
+                    if (point_in_polygon(pt, hullH) != 0 && point_in_polygon(pt, itemH.verts) == 0) {
+                        double min_d2 = std::numeric_limits<double>::infinity();
+                        const size_t nv = itemH.verts.size();
+                        for (size_t e = 0; e < nv; ++e) {
+                            double d2 = point_segment_dist2(pt, itemH.verts[e], itemH.verts[(e + 1 == nv) ? 0 : (e + 1)]);
+                            if (d2 < min_d2) min_d2 = d2;
+                        }
+                        probes.push_back({pt, std::sqrt(min_d2)});
                     }
                 }
             }
-            if (!found) continue;
+            if (probes.empty()) continue;
+            std::sort(probes.begin(), probes.end(), [](const Probe& a, const Probe& b) {
+                return a.clearance > b.clearance;
+            });
+            if (probes.size() > 16) probes.resize(16);
 
-            // Local 8-dir polish pulling guest deep into the host pocket
-            for (double step : {15.0, 5.0, 1.5, 0.4}) {
-                bool imp = true;
-                for (int it = 0; it < 8 && imp; ++it) {
-                    imp = false;
-                    static constexpr double dirs[8][2] = {
-                        {1, 0}, {-1, 0}, {0, 1}, {0, -1},
-                        {0.7071, 0.7071}, {0.7071, -0.7071}, {-0.7071, 0.7071}, {-0.7071, -0.7071}
-                    };
-                    for (int d = 0; d < 8; ++d) {
-                        Pt np{best_pos.x + dirs[d][0] * step, best_pos.y + dirs[d][1] * step};
-                        build_item_geometry(guest, {np.x, np.y, best_th_g}, true, itemG);
+            for (int gi = 0; gi < T; ++gi) {
+                if (gi == hi) continue;
+                const auto& guest = protos[gi];
+                if (guest.quantity <= 0 || guest.valid_angles.empty()) continue;
+                if (guest.area > 1.25 * conc_area) continue;
+
+                PlacedItem itemG;
+                double best_box_area = std::numeric_limits<double>::infinity();
+                Pt best_pos{0.0, 0.0};
+                double best_th_g = 0.0;
+                bool found = false;
+
+                std::vector<double> g_angles;
+                auto add_g_ang = [&](double a) {
+                    double w = wrap_angle(a);
+                    if (!angle_in_intervals(w, guest.valid_angles)) return;
+                    for (double ex : g_angles) {
+                        double d = std::fabs(w - ex);
+                        if (std::min(d, kTwoPi - d) < 1e-2) return;
+                    }
+                    g_angles.push_back(w);
+                };
+                if (guest.is_circle) {
+                    g_angles.push_back(0.0);
+                } else {
+                    for (int ak = 0; ak < 8; ++ak) {
+                        add_g_ang(guest.calipers.obb_angle + ak * (kPi * 0.25));
+                    }
+                    if (!host.pocket_anchors.empty()) {
+                        double w_ang = host.pocket_anchors[0].inner_wall_angle;
+                        for (int m = 0; m < 4; ++m) {
+                            add_g_ang(th_h + w_ang - guest.calipers.obb_angle + m * (0.5 * kPi));
+                            if (!guest.calipers.top_hull_edge_angles.empty()) {
+                                add_g_ang(th_h + w_ang - guest.calipers.top_hull_edge_angles[0] + m * (0.5 * kPi));
+                            }
+                        }
+                    }
+                }
+
+                for (const auto& pr : probes) {
+                    for (double ang : g_angles) {
+                        build_item_geometry(guest, {pr.p.x, pr.p.y, ang}, true, itemG);
                         auto ci = evaluate_pair_collision(itemH, itemG, 0.0, g_eff, false);
                         if (ci.collided) continue;
                         AABB comb = boxH;
                         comb.expand(itemG.aabb);
                         double ca = comb.width() * comb.height();
-                        if (ca < best_box_area - 1e-2) {
+                        if (ca < best_box_area) {
                             best_box_area = ca;
-                            best_pos = np;
-                            imp = true;
+                            best_pos = pr.p;
+                            best_th_g = ang;
+                            found = true;
                         }
                     }
                 }
-            }
+                if (!found) continue;
 
-            // Require guest to genuinely nest inside/tight to host OBB with clear density boost!
-            double orig_dens = host.area / boxH_area;
-            double comb_dens = (host.area + guest.area) / std::max(1.0, best_box_area);
-            double gain = comb_dens - orig_dens;
-            if (gain < 0.035 || best_box_area > boxH_area * 1.15) continue;
-
-            PocketClusterProto cl;
-            cl.host_tid = hi;
-            cl.guest_tid = gi;
-            cl.host_base_theta = th_h;
-            cl.guest_base_theta = best_th_g;
-            cl.guest_rel_pos = best_pos;
-            cl.hull_gain = gain;
-
-            struct AngEff { double dth; double eta; };
-            std::vector<AngEff> effs;
-            for (int k = 0; k < 4; ++k) {
-                double dth = k * 0.5 * kPi;
-                double ta = wrap_angle(th_h + dth);
-                double tb = guest.is_circle ? 0.0 : wrap_angle(best_th_g + dth);
-                if (!angle_in_intervals(ta, host.valid_angles)) continue;
-                if (!guest.is_circle && !angle_in_intervals(tb, guest.valid_angles)) continue;
-                double cs = std::cos(dth), sn = std::sin(dth);
-                Pt rb{cs * best_pos.x - sn * best_pos.y, sn * best_pos.x + cs * best_pos.y};
-                AABB ba = rotated_local_aabb(host, ta, true);
-                AABB bb = rotated_local_aabb(guest, tb, true);
-                bb.min_x += rb.x; bb.max_x += rb.x;
-                bb.min_y += rb.y; bb.max_y += rb.y;
-                ba.expand(bb);
-                if (ba.width() <= L - 1e-3 && ba.height() <= W - 1e-3) {
-                    cl.cluster_angles.push_back(dth);
-                    int rows = std::max(1, static_cast<int>(std::floor((W + g_eff) / (ba.height() + g_eff))));
-                    double eta = static_cast<double>(rows) / (ba.width() + g_eff);
-                    effs.push_back({dth, eta});
+                // Local 8-dir polish pulling guest deep into the host pocket
+                for (double step : {15.0, 5.0, 1.5, 0.4}) {
+                    bool imp = true;
+                    for (int it = 0; it < 8 && imp; ++it) {
+                        imp = false;
+                        static constexpr double dirs[8][2] = {
+                            {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                            {0.7071, 0.7071}, {0.7071, -0.7071}, {-0.7071, 0.7071}, {-0.7071, -0.7071}
+                        };
+                        for (int d = 0; d < 8; ++d) {
+                            Pt np{best_pos.x + dirs[d][0] * step, best_pos.y + dirs[d][1] * step};
+                            build_item_geometry(guest, {np.x, np.y, best_th_g}, true, itemG);
+                            auto ci = evaluate_pair_collision(itemH, itemG, 0.0, g_eff, false);
+                            if (ci.collided) continue;
+                            AABB comb = boxH;
+                            comb.expand(itemG.aabb);
+                            double ca = comb.width() * comb.height();
+                            if (ca < best_box_area - 1e-2) {
+                                best_box_area = ca;
+                                best_pos = np;
+                                imp = true;
+                            }
+                        }
+                    }
                 }
-            }
-            if (!cl.cluster_angles.empty()) {
-                std::sort(effs.begin(), effs.end(), [](const AngEff& a, const AngEff& b) {
-                    return a.eta > b.eta;
-                });
-                for (const auto& e : effs) cl.strip_eff_angles.push_back(e.dth);
-                cl.valid = true;
-                all_cands.push_back(std::move(cl));
+
+                // Require guest to genuinely nest inside/tight to host OBB with clear density boost
+                // (or near-zero AABB expansion free ride for small circles/trim inside large U-pockets!)
+                double orig_dens = host.area / boxH_area;
+                double comb_dens = (host.area + guest.area) / std::max(1.0, best_box_area);
+                double gain = comb_dens - orig_dens;
+                bool free_ride = (best_box_area <= boxH_area * 1.012 && gain >= 0.010);
+                if (!free_ride && (gain < 0.035 || best_box_area > boxH_area * 1.16)) continue;
+
+                PocketClusterProto cl;
+                cl.host_tid = hi;
+                cl.guest_tid = gi;
+                cl.host_base_theta = th_h;
+                cl.guest_base_theta = best_th_g;
+                cl.guest_rel_pos = best_pos;
+                cl.hull_gain = gain;
+
+                struct AngEff { double dth; double eta; };
+                std::vector<AngEff> effs;
+                for (int k = 0; k < 4; ++k) {
+                    double dth = k * 0.5 * kPi;
+                    double ta = wrap_angle(th_h + dth);
+                    double tb = guest.is_circle ? 0.0 : wrap_angle(best_th_g + dth);
+                    if (!angle_in_intervals(ta, host.valid_angles)) continue;
+                    if (!guest.is_circle && !angle_in_intervals(tb, guest.valid_angles)) continue;
+                    double cs = std::cos(dth), sn = std::sin(dth);
+                    Pt rb{cs * best_pos.x - sn * best_pos.y, sn * best_pos.x + cs * best_pos.y};
+                    AABB ba = rotated_local_aabb(host, ta, true);
+                    AABB bb = rotated_local_aabb(guest, tb, true);
+                    bb.min_x += rb.x; bb.max_x += rb.x;
+                    bb.min_y += rb.y; bb.max_y += rb.y;
+                    ba.expand(bb);
+                    if (ba.width() <= L - 1e-3 && ba.height() <= W - 1e-3) {
+                        cl.cluster_angles.push_back(dth);
+                        int rows = std::max(1, static_cast<int>(std::floor((W + g_eff) / (ba.height() + g_eff))));
+                        double eta = static_cast<double>(rows) / (ba.width() + g_eff);
+                        effs.push_back({dth, eta});
+                    }
+                }
+                if (!cl.cluster_angles.empty()) {
+                    std::sort(effs.begin(), effs.end(), [](const AngEff& a, const AngEff& b) {
+                        return a.eta > b.eta;
+                    });
+                    for (const auto& e : effs) cl.strip_eff_angles.push_back(e.dth);
+                    cl.valid = true;
+                    all_cands.push_back(std::move(cl));
+                }
             }
         }
     }
@@ -828,21 +871,33 @@ void collect_contact_y_edges(const CDE& cde, std::vector<double>& y_top_edges, s
 
 std::vector<Pt> build_pocket_candidates(const CDE& cde) {
     std::vector<Pt> pts;
-    for (const auto& it : cde.items) {
-        if (!it.active || it.is_circle) continue;
+    auto collect_from_item = [&](const PlacedItem& it) {
+        if (!it.active || it.is_circle || it.type_idx < 0 ||
+            it.type_idx >= static_cast<int>(cde.protos.size())) {
+            return;
+        }
         const auto& pp = cde.protos[it.type_idx];
-        if (pp.solidity >= 0.85) continue;
-        double cx = 0.5 * (it.aabb.min_x + it.aabb.max_x);
-        double cy = 0.5 * (it.aabb.min_y + it.aabb.max_y);
-        double wx = 0.28 * it.aabb.width();
-        double wy = 0.28 * it.aabb.height();
-        Pt probes[5] = {{cx, cy}, {cx - wx, cy}, {cx + wx, cy}, {cx, cy - wy}, {cx, cy + wy}};
-        for (const Pt& p : probes) {
-            if (p.x > 5.0 && p.x < cde.L - 5.0 && p.y > 5.0 && p.y < cde.W - 5.0) {
-                if (point_in_polygon(p, it.verts) == 0) pts.push_back(p);
+        for (const auto& anc : pp.pocket_anchors) {
+            Pt wp = it.tf.apply(anc.pos);
+            if (wp.x > 3.0 && wp.x < cde.L - 3.0 && wp.y > 3.0 && wp.y < cde.W - 3.0) {
+                pts.push_back(wp);
             }
         }
-    }
+        if (pp.pocket_anchors.empty() && pp.solidity < 0.85) {
+            double cx = 0.5 * (it.aabb.min_x + it.aabb.max_x);
+            double cy = 0.5 * (it.aabb.min_y + it.aabb.max_y);
+            double wx = 0.28 * it.aabb.width();
+            double wy = 0.28 * it.aabb.height();
+            Pt probes[5] = {{cx, cy}, {cx - wx, cy}, {cx + wx, cy}, {cx, cy - wy}, {cx, cy + wy}};
+            for (const Pt& p : probes) {
+                if (p.x > 5.0 && p.x < cde.L - 5.0 && p.y > 5.0 && p.y < cde.W - 5.0) {
+                    if (point_in_polygon(p, it.verts) == 0) pts.push_back(p);
+                }
+            }
+        }
+    };
+    for (const auto& it : cde.items) collect_from_item(it);
+    for (const auto& ob : cde.obstacles) collect_from_item(ob);
     return pts;
 }
 
@@ -1678,17 +1733,43 @@ struct SeparationEngine {
     std::vector<CDE::NeighborHit> tmp_hits;
     GeoBanditLNS bandit;
     double area_cv_norm = 0.0;
+    bool allow_pocket_teleport = true;
+    std::vector<uint8_t> can_be_pocket_guest;
+    std::vector<uint8_t> is_pocket_host_type;
 
-    SeparationEngine(CDE& cde_, FastRNG& rng_) : cde(cde_), rng(rng_) {
-        // Precompute piece-area heterogeneity context feature in [0, 1]
+    SeparationEngine(CDE& cde_, FastRNG& rng_, bool pocket_tp = true)
+        : cde(cde_), rng(rng_), allow_pocket_teleport(pocket_tp) {
+        // Precompute piece-area heterogeneity context feature in [0, 1] + pocket guest/host eligibility
         if (!cde.protos.empty()) {
+            const size_t T = cde.protos.size();
+            can_be_pocket_guest.assign(T, 0);
+            is_pocket_host_type.assign(T, 0);
+            double max_poc_area = 0.0;
+            double max_poc_rad = 0.0;
             double sum_a = 0.0, sum_a2 = 0.0;
             int cnt = 0;
-            for (const auto& pp : cde.protos) {
+            for (size_t t = 0; t < T; ++t) {
+                const auto& pp = cde.protos[t];
+                if (!pp.pocket_anchors.empty()) {
+                    is_pocket_host_type[t] = 1;
+                    for (const auto& anc : pp.pocket_anchors) {
+                        max_poc_area = std::max(max_poc_area, anc.area);
+                        max_poc_rad = std::max(max_poc_rad, anc.radius);
+                    }
+                }
                 for (int q = 0; q < pp.quantity; ++q) {
                     sum_a += pp.area;
                     sum_a2 += pp.area * pp.area;
                     cnt++;
+                }
+            }
+            if (max_poc_area > 0.0) {
+                for (size_t t = 0; t < T; ++t) {
+                    const auto& pp = cde.protos[t];
+                    if (pp.area <= 1.35 * max_poc_area &&
+                        (!pp.is_circle || pp.radius <= max_poc_rad * 1.55)) {
+                        can_be_pocket_guest[t] = 1;
+                    }
                 }
             }
             if (cnt > 1 && sum_a > 1e-9) {
@@ -1732,8 +1813,8 @@ struct SeparationEngine {
                 item_u_loss[i] += ol;
                 total_u_loss += ol;
             }
-            if (cde.frieze_p2) {
-                double sl = cde.query_p2_self_loss(cde.items[i], buf.ht_item, nullptr);
+            if (cde.periodic) {
+                double sl = cde.query_periodic_self_loss(cde.items[i], buf.ht_item, nullptr);
                 item_self_loss[i] = sl;
                 total_self_loss += sl;
                 item_u_loss[i] += sl;
@@ -1798,8 +1879,8 @@ struct SeparationEngine {
             item_u_loss[i] += ol;
             total_u_loss += ol;
         }
-        if (cde.frieze_p2) {
-            double sl = cde.query_p2_self_loss(cde.items[i], buf.ht_item, nullptr);
+        if (cde.periodic) {
+            double sl = cde.query_periodic_self_loss(cde.items[i], buf.ht_item, nullptr);
             item_self_loss[i] = sl;
             total_self_loss += sl;
             item_u_loss[i] += sl;
@@ -2027,7 +2108,10 @@ struct SeparationEngine {
             // Deduplicate within (dup_xy, dup_th)
             for (int k = 0; k < topk_n; ++k) {
                 double dx = std::fabs(tf.x - topk[k].tf.x);
-                if (cde.periodic && cde.L > 1e-6) dx = std::min(dx, std::fabs(cde.L - dx));
+                if (cde.periodic && cde.L > 1e-6) {
+                    double per = cde.frieze_p2 ? (2.0 * cde.L) : cde.L;
+                    dx = std::min(dx, std::fabs(per - dx));
+                }
                 double dy = std::fabs(tf.y - topk[k].tf.y);
                 double dth = std::fabs(tf.theta - topk[k].tf.theta);
                 dth = std::min(dth, kTwoPi - dth);
@@ -2099,6 +2183,87 @@ struct SeparationEngine {
                         commit_move(i, topk[0].tf);
                         return true;
                     }
+                }
+            }
+        }
+
+        // 1b. Convex-Deficiency Pocket Teleportation (periodic p2/p1 + flat + ghost mold hosts!)
+        // Teleports small polygons & circles across U-shape walls directly into rotated Hull(P)\P PoIs!
+        if (allow_pocket_teleport && it.type_idx >= 0 &&
+            static_cast<size_t>(it.type_idx) < can_be_pocket_guest.size() &&
+            can_be_pocket_guest[it.type_idx]) {
+            auto probe_host_pose = [&](int h_tid, Transform2D h_tf) -> bool {
+                const auto& h_pp = cde.protos[h_tid];
+                for (const auto& anc : h_pp.pocket_anchors) {
+                    if (pp.area > 1.35 * anc.area) continue;
+                    if (is_circ && pp.radius + 0.5 * cde.g_eff > anc.radius * 1.55) continue;
+                    Pt wp = h_tf.apply(anc.pos);
+                    if (!cde.periodic && (wp.x < win_x0 - 150.0 || wp.x > win_x1 + 150.0)) continue;
+                    if (is_circ) {
+                        const double jr = std::max(2.0, 0.25 * std::fabs(anc.radius - pp.radius));
+                        Transform2D c0{wp.x, wp.y, 0.0};
+                        if (eval_and_insert(c0) == 0.0) return true;
+                        Transform2D c1{wp.x + rng.uniform(-jr, jr), wp.y + rng.uniform(-jr, jr), 0.0};
+                        if (eval_and_insert(c1) == 0.0) return true;
+                    } else {
+                        const double guest_ref = !pp.calipers.top_hull_edge_angles.empty()
+                                                     ? pp.calipers.top_hull_edge_angles[0]
+                                                     : pp.calipers.obb_angle;
+                        const double base_wall = h_tf.theta + anc.inner_wall_angle - guest_ref;
+                        for (int m = 0; m < 4; ++m) {
+                            double th = project_valid_angle(pp.type_idx, base_wall + m * (0.5 * kPi));
+                            Transform2D c{wp.x, wp.y, th};
+                            if (eval_and_insert(c) == 0.0) return true;
+                        }
+                        if (std::fabs(std::sin(2.0 * (anc.inner_wall_angle - anc.bridge_angle))) > 0.14) {
+                            const double base_br = h_tf.theta + anc.bridge_angle - pp.calipers.obb_angle;
+                            for (int m : {0, 2}) {
+                                double th = project_valid_angle(pp.type_idx, base_br + m * (0.5 * kPi));
+                                Transform2D c{wp.x, wp.y, th};
+                                if (eval_and_insert(c) == 0.0) return true;
+                            }
+                        }
+                        if (h_tid == it.type_idx) {
+                            for (double dth : {0.0, kPi}) {
+                                double th = project_valid_angle(pp.type_idx, h_tf.theta + dth);
+                                Transform2D c{wp.x, wp.y, th};
+                                if (eval_and_insert(c) == 0.0) return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
+
+            const int start_h = (N > 0) ? rng.randint(N) : 0;
+            int checked_hosts = 0;
+            const int max_hosts = cde.periodic ? 12 : 10;
+            for (int step = 0; step < N && checked_hosts < max_hosts; ++step) {
+                int h = (start_h + step) % N;
+                if (h == i || !cde.items[h].active) continue;
+                int h_tid = cde.items[h].type_idx;
+                if (h_tid < 0 || !is_pocket_host_type[h_tid]) continue;
+                checked_hosts++;
+                if (probe_host_pose(h_tid, cde.items[h].tf)) {
+                    commit_move(i, topk[0].tf);
+                    return true;
+                }
+                if (cde.frieze_p2 && h < static_cast<int>(cde.ht_items.size()) && cde.ht_items[h].active) {
+                    if (probe_host_pose(h_tid, cde.ht_items[h].tf)) {
+                        commit_move(i, topk[0].tf);
+                        return true;
+                    }
+                }
+            }
+            // Also check frozen ghost mold obstacles (in Mold-Matched End-Cap mode!)
+            int checked_obs = 0;
+            for (const auto& ob : cde.obstacles) {
+                if (checked_obs >= 6) break;
+                if (!ob.active || ob.type_idx < 0 || !is_pocket_host_type[ob.type_idx]) continue;
+                checked_obs++;
+                if (probe_host_pose(ob.type_idx, ob.tf)) {
+                    commit_move(i, topk[0].tf);
+                    return true;
                 }
             }
         }
@@ -2368,7 +2533,8 @@ struct SeparationEngine {
         return true;
     }
 
-    int apply_alns_perturbation(double win_x0, double win_x1, int op, bool deep_explore = false) {
+    int apply_alns_perturbation(double win_x0, double win_x1, int op, const Timer& global_timer, bool deep_explore = false) {
+        if (global_timer.past_reserve(1.1)) return -1;
         int worst_i = -1;
         double worst_l = -1.0;
         for (int i = 0; i < N; ++i) {
@@ -2420,6 +2586,10 @@ struct SeparationEngine {
                 const double md = std::max(8.0, std::min(pp.calipers.obb_wid, pp.calipers.obb_len));
                 Transform2D best_tf = cde.items[id].tf;
                 cde.clamp_to_container(pp.type_idx, best_tf, buf.item);
+                if (global_timer.past_reserve(1.1)) {
+                    commit_move(id, best_tf);
+                    continue;
+                }
                 double best_ul = 0.0;
                 double best_wl = cde.evaluate_move_loss(id, best_tf, buf, pair_weights, N, &best_ul);
                 double cx0 = std::max(0.0, best_tf.x - 520.0);
@@ -2472,7 +2642,7 @@ struct SeparationEngine {
                 for (int id : evict) cde.remove_item(id);
                 rebuild_graph(false);
                 // First try moving worst_i directly into the opened void pocket!
-                if (has_void) {
+                if (has_void && !global_timer.past_reserve(1.1)) {
                     const auto& pp = cde.protos[cde.items[worst_i].type_idx];
                     const double md = std::max(8.0, std::min(pp.calipers.obb_wid, pp.calipers.obb_len));
                     Transform2D best_tf = cde.items[worst_i].tf;
@@ -2491,7 +2661,7 @@ struct SeparationEngine {
                     }
                     if (best_wl > 0.0) best_tf = run_acd_5axis(worst_i, best_tf, best_wl, best_ul, 0.16 * md, 0.01 * md, 0.06, 0.005, 16);
                     commit_move(worst_i, best_tf);
-                } else {
+                } else if (!global_timer.past_reserve(1.1)) {
                     search_and_move_item(worst_i, win_x0, win_x1, 20, 26, true, false);
                 }
                 // Re-insert evicted blockers (largest first) with ACD
@@ -2503,6 +2673,10 @@ struct SeparationEngine {
                     const double md = std::max(8.0, std::min(pp.calipers.obb_wid, pp.calipers.obb_len));
                     Transform2D best_tf = cde.items[id].tf;
                     cde.clamp_to_container(pp.type_idx, best_tf, buf.item);
+                    if (global_timer.past_reserve(1.1)) {
+                        commit_move(id, best_tf);
+                        continue;
+                    }
                     double best_ul = 0.0;
                     double best_wl = cde.evaluate_move_loss(id, best_tf, buf, pair_weights, N, &best_ul);
                     for (int k = 0; k < 48 && best_wl > 0.0; ++k) {
@@ -2540,9 +2714,7 @@ struct SeparationEngine {
             });
             for (int id : evict) cde.remove_item(id);
             rebuild_graph(false);
-            // If removing the pinch cluster yields a collision-free remaining sheet, run quick 2-pass Barrier-VBD
-            // to cooperatively open physical room for the evicted pieces!
-            if (!cde.periodic && is_zero_collision()) {
+            if (!cde.periodic && is_zero_collision() && !global_timer.past_reserve(1.2)) {
                 BarrierVBDConfig vcfg;
                 vcfg.num_passes = 2;
                 vcfg.d_hat_init = 2.0;
@@ -2550,7 +2722,7 @@ struct SeparationEngine {
                 vcfg.time_budget_ms = 18.0;
                 barrier_vbd_compact(cde, vcfg);
             } else if (!cde.periodic && colliding_edges <= static_cast<int>(evict.size()) * 2 && total_obs_loss <= 1e-12) {
-                compact_left_feasible(cde, 1);
+                compact_left_feasible(cde, 1, &global_timer);
             }
             rebuild_graph(false);
             for (int id : evict) {
@@ -2558,6 +2730,10 @@ struct SeparationEngine {
                 const double md = std::max(8.0, std::min(pp.calipers.obb_wid, pp.calipers.obb_len));
                 Transform2D best_tf = cde.items[id].tf;
                 cde.clamp_to_container(pp.type_idx, best_tf, buf.item);
+                if (global_timer.past_reserve(1.1)) {
+                    commit_move(id, best_tf);
+                    continue;
+                }
                 double best_ul = 0.0;
                 double best_wl = cde.evaluate_move_loss(id, best_tf, buf, pair_weights, N, &best_ul);
                 for (int k = 0; k < 60 && best_wl > 0.0; ++k) {
@@ -2768,7 +2944,7 @@ struct SeparationEngine {
                 int chosen_op = bandit.select_arm(ctx, rng, allowed);
                 double before_alns = total_u_loss;
                 auto t_op0 = Clock::now();
-                int op = apply_alns_perturbation(win_x0, win_x1, chosen_op, strikes_since_best >= 18);
+                int op = apply_alns_perturbation(win_x0, win_x1, chosen_op, global_timer, strikes_since_best >= 18);
                 double op_ms = std::max(0.5, std::chrono::duration<double, std::milli>(Clock::now() - t_op0).count());
                 if (is_zero_collision()) {
                     if (op >= 0) bandit.update(op, ctx, 2.5);
@@ -2878,7 +3054,8 @@ UnrollResult unroll_periodic_items(
 }
 
 // Exact Frieze-Group p2 Unroller (alternating even T0 & odd 180-deg half-turn T1 = sigma_dx(T0), pure SO(2)!)
-// Evaluates BOTH even-first (m0=0) and odd-first (m0=1) phases and picks max copies / min span!
+// Combines fixed-index baselines m0 in {0, 1} with an exact O(N_tile^2) Minimum-Overhang p2 Seam Cut
+// over canonicalized orbits c_{x,i} in [0, dx], selecting M contiguous collision-free orbit elements per piece!
 UnrollResult unroll_frieze_p2_items(
     const std::vector<PieceProto>& protos,
     const std::vector<ItemSpecTF>& tile_items,
@@ -2886,45 +3063,72 @@ UnrollResult unroll_frieze_p2_items(
     int k_sets,
     double L_sheet,
     double W_sheet,
-    int forced_M = 0) {
+    int forced_M = 0,
+    bool allow_seam_cut = true) {
     UnrollResult best_res;
     if (dx <= 1e-6 || tile_items.empty()) return best_res;
 
-    double min0 = std::numeric_limits<double>::infinity();
-    double max0 = -std::numeric_limits<double>::infinity();
-    for (const auto& it : tile_items) {
-        AABB loc = rotated_local_aabb(protos[it.type_idx], it.tf.theta, false);
-        min0 = std::min(min0, it.tf.x + loc.min_x);
-        max0 = std::max(max0, it.tf.x + loc.max_x);
-    }
-    // Tile m bounds:
-    //   even m=2q:   [2q*dx + min0, 2q*dx + max0]
-    //   odd  m=2q+1: [2(q+1)*dx - max0, 2(q+1)*dx - min0]
-    auto tile_bounds = [&](int m, double& lo, double& hi) {
-        if ((m & 1) == 0) {
-            double sh = static_cast<double>(m) * dx;
-            lo = sh + min0; hi = sh + max0;
-        } else {
-            double sh = static_cast<double>(m + 1) * dx;
-            lo = sh - max0; hi = sh - min0;
-        }
+    const size_t N = tile_items.size();
+    struct NormOrbitItem {
+        int type_idx;
+        Transform2D tf; // Canonical representative with AABB center cx in [0, dx]
+        double lo0;
+        double hi0;
     };
+    std::vector<NormOrbitItem> norm;
+    norm.reserve(N);
+
+    double raw_min0 = std::numeric_limits<double>::infinity();
+    double raw_max0 = -std::numeric_limits<double>::infinity();
+    const double per2 = 2.0 * dx;
+
+    for (const auto& it : tile_items) {
+        AABB raw_loc = rotated_local_aabb(protos[it.type_idx], it.tf.theta, false);
+        raw_min0 = std::min(raw_min0, it.tf.x + raw_loc.min_x);
+        raw_max0 = std::max(raw_max0, it.tf.x + raw_loc.max_x);
+
+        Transform2D ctf = it.tf;
+        double cx = ctf.x + 0.5 * (raw_loc.min_x + raw_loc.max_x);
+        double q2 = std::floor(cx / per2);
+        ctf.x -= q2 * per2;
+        cx -= q2 * per2;
+        if (cx < 0.0) { ctf.x += per2; cx += per2; }
+        if (cx >= per2) { ctf.x -= per2; cx -= per2; }
+        AABB cloc = raw_loc;
+        if (cx > dx) {
+            ctf.x = per2 - ctf.x;
+            ctf.y = W_sheet - ctf.y;
+            ctf.theta = protos[it.type_idx].is_circle ? 0.0 : wrap_angle(ctf.theta + kPi);
+            cloc = rotated_local_aabb(protos[it.type_idx], ctf.theta, false);
+        }
+        norm.push_back({it.type_idx, ctf, ctf.x + cloc.min_x, ctf.x + cloc.max_x});
+    }
 
     const double pad = 5e-5;
     const double L_usable = L_sheet - 2.0 * pad;
+
+    // 1. Evaluate legacy uniform-index phases m0 in {0, 1} on raw tile_items (monotone baseline guarantee)
+    auto raw_tile_bounds = [&](int m, double& lo, double& hi) {
+        if ((m & 1) == 0) {
+            double sh = static_cast<double>(m) * dx;
+            lo = sh + raw_min0; hi = sh + raw_max0;
+        } else {
+            double sh = static_cast<double>(m + 1) * dx;
+            lo = sh - raw_max0; hi = sh - raw_min0;
+        }
+    };
 
     for (int m0 : {0, 1}) {
         int M = forced_M;
         double span_min = 0.0, span_max = 0.0;
         if (M <= 0) {
-            // Incrementally find maximum M copies starting at m0 fitting within L_usable
-            int max_try = static_cast<int>(std::floor(L_usable / dx)) + 3;
+            int max_try = static_cast<int>(std::floor(L_usable / dx)) + 4;
             int best_M = 0;
             double cur_lo = std::numeric_limits<double>::infinity();
             double cur_hi = -std::numeric_limits<double>::infinity();
             for (int c = 1; c <= max_try; ++c) {
                 double lo, hi;
-                tile_bounds(m0 + c - 1, lo, hi);
+                raw_tile_bounds(m0 + c - 1, lo, hi);
                 cur_lo = std::min(cur_lo, lo);
                 cur_hi = std::max(cur_hi, hi);
                 if (cur_hi - cur_lo <= L_usable) {
@@ -2941,7 +3145,7 @@ UnrollResult unroll_frieze_p2_items(
             span_max = -std::numeric_limits<double>::infinity();
             for (int c = 0; c < M; ++c) {
                 double lo, hi;
-                tile_bounds(m0 + c, lo, hi);
+                raw_tile_bounds(m0 + c, lo, hi);
                 span_min = std::min(span_min, lo);
                 span_max = std::max(span_max, hi);
             }
@@ -2950,14 +3154,14 @@ UnrollResult unroll_frieze_p2_items(
         double tot_w = span_max - span_min;
         if (forced_M <= 0 && tot_w > L_usable) continue;
 
-        if (M > best_res.M_copies || (M == best_res.M_copies && tot_w < best_res.max_x - 1e-6)) {
+        if (M > best_res.M_copies || (M == best_res.M_copies && (pad + tot_w) < best_res.max_x - 1e-6)) {
             UnrollResult cur;
             cur.M_copies = M;
             cur.n_total = M * k_sets;
-            cur.span = max0 - min0;
+            cur.span = (M == 1) ? tot_w : (raw_max0 - raw_min0);
             cur.overhang = std::max(0.0, cur.span - dx);
             cur.max_x = pad + tot_w;
-            cur.items.reserve(static_cast<size_t>(M) * tile_items.size());
+            cur.items.reserve(static_cast<size_t>(M) * N);
             const double shift_all = pad - span_min;
             for (int c = 0; c < M; ++c) {
                 int m = m0 + c;
@@ -2976,6 +3180,113 @@ UnrollResult unroll_frieze_p2_items(
             }
             best_res = std::move(cur);
         }
+    }
+
+    if (!allow_seam_cut) return best_res;
+
+    // 2. Exact Minimum-Overhang p2 Seam Cut over canonical orbits (cx in [0, dx] => x_min(i, m) monotone in m!)
+    auto item_lo = [&](size_t i, int m) -> double {
+        if ((m & 1) == 0) return static_cast<double>(m) * dx + norm[i].lo0;
+        return static_cast<double>(m + 1) * dx - norm[i].hi0;
+    };
+    auto item_hi = [&](size_t i, int m) -> double {
+        if ((m & 1) == 0) return static_cast<double>(m) * dx + norm[i].hi0;
+        return static_cast<double>(m + 1) * dx - norm[i].lo0;
+    };
+
+    std::vector<double> cand_cuts;
+    cand_cuts.reserve(2 * N);
+    for (size_t i = 0; i < N; ++i) {
+        cand_cuts.push_back(item_lo(i, 0));
+        cand_cuts.push_back(item_lo(i, 1));
+    }
+
+    std::vector<int> k_start(N, 0);
+    std::vector<int> best_k_start;
+    int best_cut_M = best_res.M_copies;
+    double best_cut_tot_w = (best_res.M_copies > 0) ? (best_res.max_x - pad) : std::numeric_limits<double>::infinity();
+    double best_cut_span1 = 0.0;
+    double best_cut_min = 0.0;
+    double best_cut_s = 0.0;
+
+    for (double s : cand_cuts) {
+        double lo_all = std::numeric_limits<double>::infinity();
+        double hi_1 = -std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < N; ++i) {
+            int m = 2 * static_cast<int>(std::floor((s - norm[i].lo0) / per2));
+            while (item_lo(i, m - 1) >= s - 1e-9) --m;
+            while (item_lo(i, m) < s - 1e-9) ++m;
+            k_start[i] = m;
+            lo_all = std::min(lo_all, item_lo(i, m));
+            hi_1 = std::max(hi_1, item_hi(i, m));
+        }
+
+        int M = forced_M;
+        double span_max = hi_1;
+        if (M <= 0) {
+            if (hi_1 - lo_all > L_usable) continue;
+            int max_try = static_cast<int>(std::floor(L_usable / dx)) + 4;
+            int cur_best_M = 1;
+            double cur_hi = hi_1;
+            for (int c = 2; c <= max_try; ++c) {
+                for (size_t i = 0; i < N; ++i) {
+                    cur_hi = std::max(cur_hi, item_hi(i, k_start[i] + c - 1));
+                }
+                if (cur_hi - lo_all <= L_usable) {
+                    cur_best_M = c;
+                    span_max = cur_hi;
+                } else {
+                    break; // Since item_hi(i, m) is non-decreasing in m, cur_hi only grows!
+                }
+            }
+            M = cur_best_M;
+        } else {
+            span_max = -std::numeric_limits<double>::infinity();
+            for (int c = 0; c < M; ++c) {
+                for (size_t i = 0; i < N; ++i) {
+                    span_max = std::max(span_max, item_hi(i, k_start[i] + c));
+                }
+            }
+        }
+        double tot_w = span_max - lo_all;
+        if (forced_M <= 0 && tot_w > L_usable) continue;
+
+        if (M > best_cut_M || (M == best_cut_M && tot_w < best_cut_tot_w - 1e-6)) {
+            best_cut_M = M;
+            best_cut_tot_w = tot_w;
+            best_cut_span1 = hi_1 - lo_all;
+            best_cut_min = lo_all;
+            best_cut_s = s;
+            best_k_start = k_start;
+        }
+    }
+
+    if (!best_k_start.empty()) {
+        UnrollResult cur;
+        cur.M_copies = best_cut_M;
+        cur.n_total = best_cut_M * k_sets;
+        cur.span = best_cut_span1;
+        cur.overhang = std::max(0.0, cur.span - dx);
+        cur.cut_s = best_cut_s;
+        cur.max_x = pad + best_cut_tot_w;
+        cur.items.reserve(static_cast<size_t>(best_cut_M) * N);
+        const double shift_all = pad - best_cut_min;
+        // Emit copy-by-copy (c = 0 .. M-1) so each contiguous block of N items forms 1 crystal slice (k_sets kits)!
+        for (int c = 0; c < best_cut_M; ++c) {
+            for (size_t i = 0; i < N; ++i) {
+                int m = best_k_start[i] + c;
+                const auto& src = norm[i];
+                if ((m & 1) == 0) {
+                    double sh = static_cast<double>(m) * dx + shift_all;
+                    cur.items.push_back({src.type_idx, {src.tf.x + sh, src.tf.y, src.tf.theta}});
+                } else {
+                    double sh = static_cast<double>(m + 1) * dx + shift_all;
+                    double nt = protos[src.type_idx].is_circle ? 0.0 : wrap_angle(src.tf.theta + kPi);
+                    cur.items.push_back({src.type_idx, {sh - src.tf.x, W_sheet - src.tf.y, nt}});
+                }
+            }
+        }
+        best_res = std::move(cur);
     }
     return best_res;
 }
@@ -3040,14 +3351,14 @@ int try_tshape_tail_sets(
         mapped.push_back({it.type_idx, mtf});
     }
     for (const auto& it : mapped) flat_cde.add_item(it.type_idx, it.tf);
-    cur_max_x = compact_left_feasible(flat_cde, 1);
+    cur_max_x = compact_left_feasible(flat_cde, 1, &global_timer);
     return added;
 }
 
 // ============================================================================
-// Exact Seam-Aware Multi-Tile Transition DP (Formulation 3B + Free 180-deg Twins)
-// Combines p1 + p2 tiles across k=1..4 with exact Minkowski horizontal contact shifts!
-// Erases 80-95% of fixed-sheet tail quantization waste & generates ultra-tight n+1 seeds!
+// Exact Seam-Aware 2-Hop Markov Multi-Tile Transition DP (with Free 180-deg Twins)
+// Combines p1 + p2 + cascade tiles across k=1..4 with exact Minkowski contact shifts,
+// completely eliminating Zero-Shift Collapse and 2-hop multi-period overhang collisions!
 // ============================================================================
 struct PoolTileNorm {
     int k_sets = 0;
@@ -3096,17 +3407,22 @@ void solve_multitile_transition_dp(
     const std::vector<PieceProto>& protos,
     const std::vector<PairProto>& pairs,
     const std::vector<BestPeriodicTile>& all_tiles,
-    int n_naive_ub,
+    int n_ub,
     const Timer& global_timer,
     SharedState& shared,
     bool verbose,
     std::vector<ItemSpecTF>* out_plus1_seed = nullptr,
-    double* out_plus1_L = nullptr) {
-    if (!prob.obstacles.empty() || all_tiles.empty() || global_timer.past_reserve(0.40)) return;
+    double* out_plus1_L = nullptr,
+    bool use_2hop_dp = true) {
+    if (!prob.obstacles.empty() || all_tiles.empty() || global_timer.past_reserve(0.45)) return;
 
-    // 1. Build normalized exact-polygon pool (+ FREE 180-deg rotated twins!)
     int n_set_inst = 0;
-    for (const auto& pp : protos) n_set_inst += pp.quantity;
+    double one_set_floor = 0.0;
+    for (const auto& pp : protos) {
+        n_set_inst += pp.quantity;
+        one_set_floor += pp.quantity * pp.inflated_area;
+    }
+    one_set_floor /= std::max(1.0, prob.W);
     const size_t max_src = (n_set_inst >= 20) ? 5 : 8;
 
     std::vector<BestPeriodicTile> sorted_src = all_tiles;
@@ -3155,6 +3471,9 @@ void solve_multitile_transition_dp(
             UnrollResult u1 = unroll_periodic_items(protos, t.items, t.dx, t.k_sets, 1e9, 1);
             if (u1.items.empty()) continue;
             base_norm = std::move(u1.items);
+        } else if (use_2hop_dp) {
+            UnrollResult u1 = unroll_frieze_p2_items(protos, t.items, t.dx, t.k_sets, 1e9, prob.W, 1, true);
+            base_norm = u1.items.empty() ? t.items : std::move(u1.items);
         } else {
             base_norm = t.items;
         }
@@ -3188,52 +3507,67 @@ void solve_multitile_transition_dp(
         }
     }
 
-    // 3. Exact Shortest-Path Sequence Transition DP R[s][j]
+    // 3. Exact 2-Hop Markov Sequence Transition DP: state (s, i, j), i in [0..M] (M = start sentinel), j in [0..M-1]
     const int cur_best_n = shared.best_n.load(std::memory_order_relaxed);
-    const int n_max = std::min(n_naive_ub, std::max(cur_best_n + 2, 1));
+    const int n_max = std::min(n_ub, std::max(cur_best_n + 2, 1));
     struct DPNode {
         double end_x = 1e18;
         double start_x = 1e18;
+        double prev_start_x = -1e18;
         int prev_s = -1;
-        int prev_j = -1;
+        int prev_i = -1;
     };
-    std::vector<DPNode> dp(static_cast<size_t>(n_max + 1) * M);
-    auto at = [&](int s, int j) -> DPNode& { return dp[static_cast<size_t>(s) * M + j]; };
+    const size_t stride_i = static_cast<size_t>(M);
+    const size_t stride_s = static_cast<size_t>(M + 1) * stride_i;
+    std::vector<DPNode> dp(static_cast<size_t>(n_max + 1) * stride_s);
+    auto at = [&](int s, int i, int j) -> DPNode& {
+        return dp[static_cast<size_t>(s) * stride_s + static_cast<size_t>(i) * stride_i + static_cast<size_t>(j)];
+    };
 
     const double pad = 5e-5;
     for (int j = 0; j < M; ++j) {
         int kj = pool[j].k_sets;
         if (kj <= n_max) {
-            at(kj, j) = {pad + pool[j].span, pad, -1, -1};
+            at(kj, M, j) = {pad + pool[j].span, pad, -1e18, 0, -1};
         }
     }
     for (int s = 1; s < n_max; ++s) {
-        for (int i = 0; i < M; ++i) {
-            const DPNode& cur = at(s, i);
-            if (cur.end_x >= 1e17) continue;
+        for (int i = 0; i <= M; ++i) {
             for (int j = 0; j < M; ++j) {
-                int ns = s + pool[j].k_sets;
-                if (ns > n_max) continue;
-                double n_start = cur.start_x + shift[static_cast<size_t>(i) * M + j];
-                double n_end = std::max(cur.end_x, n_start + pool[j].span);
-                DPNode& dst = at(ns, j);
-                if (n_end < dst.end_x - 1e-6 || (std::fabs(n_end - dst.end_x) <= 1e-6 && n_start < dst.start_x)) {
-                    dst = {n_end, n_start, s, i};
+                const DPNode& cur = at(s, i, j);
+                if (cur.end_x >= 1e17) continue;
+                for (int m = 0; m < M; ++m) {
+                    int ns = s + pool[m].k_sets;
+                    if (ns > n_max) continue;
+                    double n_start = cur.start_x + shift[static_cast<size_t>(j) * M + m];
+                    if (use_2hop_dp && i < M) {
+                        double hop2 = cur.prev_start_x + shift[static_cast<size_t>(i) * M + m];
+                        if (hop2 > n_start) n_start = hop2;
+                    }
+                    double n_end = std::max(cur.end_x, n_start + pool[m].span);
+                    DPNode& dst = at(ns, j, m);
+                    if (n_end < dst.end_x - 1e-6 || (std::fabs(n_end - dst.end_x) <= 1e-6 && n_start < dst.start_x)) {
+                        dst = {n_end, n_start, cur.start_x, s, i};
+                    }
                 }
             }
         }
     }
 
-    // Helper: reconstruct & strictly verify full chain in flat CDE (resolving any rare 2-hop overlap!)
-    auto build_verified_chain = [&](int s_target, int j_end, double L_cap,
+    // Helper: reconstruct & strictly verify full chain in flat CDE (resolving any residual >=3-hop overlap!)
+    auto build_verified_chain = [&](int s_target, int i_end, int j_end, double L_cap,
                                     CDE& flat_cde, double& out_max_x) -> bool {
         std::vector<std::pair<int, double>> seq;
-        int cs = s_target, cj = j_end;
-        while (cs > 0 && cj >= 0) {
-            const DPNode& nd = at(cs, cj);
+        int cs = s_target, ci = i_end, cj = j_end;
+        while (cs > 0 && cj >= 0 && ci >= 0) {
+            const DPNode& nd = at(cs, ci, cj);
+            if (nd.end_x >= 1e17) break;
             seq.push_back({cj, nd.start_x});
-            int ps = nd.prev_s, pj = nd.prev_j;
-            cs = ps; cj = pj;
+            int ps = nd.prev_s;
+            int pi = nd.prev_i;
+            cj = (ci < M) ? ci : -1;
+            ci = pi;
+            cs = ps;
         }
         std::reverse(seq.begin(), seq.end());
         if (seq.empty()) return false;
@@ -3255,7 +3589,6 @@ void solve_multitile_transition_dp(
             };
 
             if (!tile_ok(base_sx)) {
-                // Rare 2-hop overhang collision: minimally bump right via binary search
                 double lo = 0.0, hi = 250.0;
                 while (hi < 1500.0 && !tile_ok(base_sx + hi)) hi *= 2.0;
                 if (!tile_ok(base_sx + hi)) return false;
@@ -3273,26 +3606,28 @@ void solve_multitile_transition_dp(
                 flat_cde.add_item(it.type_idx, tf);
             }
         }
-        out_max_x = compact_left_feasible(flat_cde, 1);
+        out_max_x = compact_left_feasible(flat_cde, 1, &global_timer);
         return true;
     };
 
-    // 4. Find best feasible s <= n_max fitting inside prob.L (check also s+1 in case compaction pulls it inside!)
-    int best_s = 0, best_j = -1;
+    // 4. Find best feasible s <= n_max fitting inside prob.L
+    int best_s = 0, best_i = -1, best_j = -1;
     double best_end = 1e18;
     for (int s = n_max; s >= 1; --s) {
-        for (int j = 0; j < M; ++j) {
-            if (at(s, j).end_x <= prob.L - 1e-4 && at(s, j).end_x < best_end) {
-                best_s = s; best_j = j; best_end = at(s, j).end_x;
+        for (int i = 0; i <= M; ++i) {
+            for (int j = 0; j < M; ++j) {
+                if (at(s, i, j).end_x <= prob.L - 1e-4 && at(s, i, j).end_x < best_end) {
+                    best_s = s; best_i = i; best_j = j; best_end = at(s, i, j).end_x;
+                }
             }
         }
         if (best_s > 0) break;
     }
 
-    if (best_s > 0 && best_j >= 0) {
+    if (best_s > 0 && best_j >= 0 && !global_timer.past_reserve(0.45)) {
         CDE flat_cde;
         double mx = 0.0;
-        if (build_verified_chain(best_s, best_j, prob.L, flat_cde, mx) && mx <= prob.L - 1e-4) {
+        if (build_verified_chain(best_s, best_i, best_j, prob.L, flat_cde, mx) && mx <= prob.L - 1e-4) {
             BarrierVBDConfig vcfg;
             vcfg.num_passes = 5;
             vcfg.d_hat_init = 2.5;
@@ -3301,9 +3636,14 @@ void solve_multitile_transition_dp(
             vcfg.right_wall_L = prob.L;
             auto vstats = barrier_vbd_compact(flat_cde, vcfg);
             mx = vstats.final_max_x;
-            int extra = greedy_append_sets(flat_cde, pairs, 3, global_timer, mx);
-            int t_extra = try_tshape_tail_sets(prob, protos, flat_cde, mx, global_timer);
-            if (extra + t_extra > 0) mx = compact_left_feasible(flat_cde, 1);
+            int extra = 0;
+            int t_extra = 0;
+            if (prob.L - mx >= 0.72 * one_set_floor && !global_timer.past_reserve(0.55)) {
+                int cap_tail = (flat_cde.items.size() > 350) ? 2 : 3;
+                extra = greedy_append_sets(flat_cde, pairs, cap_tail, global_timer, mx);
+                t_extra = try_tshape_tail_sets(prob, protos, flat_cde, mx, global_timer);
+                if (extra + t_extra > 0) mx = compact_left_feasible(flat_cde, 1, &global_timer);
+            }
             std::vector<ItemSpecTF> full_items;
             full_items.reserve(flat_cde.items.size());
             for (const auto& it : flat_cde.items) if (it.active) full_items.push_back({it.type_idx, it.tf});
@@ -3316,23 +3656,24 @@ void solve_multitile_transition_dp(
     }
 
     // 5. Direct Barrier-VBD Simultaneous Compaction on s = best_n + 1 mixed chain!
-    // Breaks periodicity across ALL tiles simultaneously -> often compresses 40-150 mm excess
-    // straight under prob.L in < 120 ms, AND exports a tightened super-seed for Phase 2!
     int n_try = shared.best_n.load(std::memory_order_relaxed) + 1;
-    if (n_try <= n_max) {
-        int j_p1 = -1;
+    if (n_try <= n_max && !global_timer.past_reserve(0.50)) {
+        int i_p1 = -1, j_p1 = -1;
         double end_p1 = 1e18;
-        for (int j = 0; j < M; ++j) {
-            if (at(n_try, j).end_x < end_p1) {
-                end_p1 = at(n_try, j).end_x;
-                j_p1 = j;
+        for (int i = 0; i <= M; ++i) {
+            for (int j = 0; j < M; ++j) {
+                if (at(n_try, i, j).end_x < end_p1) {
+                    end_p1 = at(n_try, i, j).end_x;
+                    i_p1 = i;
+                    j_p1 = j;
+                }
             }
         }
         bool worth_vbd = (j_p1 >= 0 && end_p1 < prob.L + 260.0);
         if (j_p1 >= 0 && end_p1 < 1e17 && (worth_vbd || (out_plus1_seed && out_plus1_L))) {
             CDE ext_cde;
             double mx = 0.0;
-            if (build_verified_chain(n_try, j_p1, std::max(prob.L + 2800.0, end_p1 + 500.0), ext_cde, mx)) {
+            if (build_verified_chain(n_try, i_p1, j_p1, std::max(prob.L + 2800.0, end_p1 + 500.0), ext_cde, mx)) {
                 if (worth_vbd && mx > prob.L - 1e-4) {
                     BarrierVBDConfig vcfg;
                     vcfg.num_passes = 10;
@@ -3365,29 +3706,429 @@ void solve_multitile_transition_dp(
     }
 }
 
+// ============================================================================
+// Pillar 4A: Two-Stage Mold-Matched End-Cap Synthesis (FriezeCascade-MoldCap)
+// Freezes the last (and for high-overhang crystals, first via 180-deg SO(2)!)
+// periodic crystal seam as an exact non-convex mold via CDE::add_ghost_item,
+// then elastically molds k_R in {1, 2} (and k_L in {0, 1}) free garment kits
+// directly into the jagged crystal overhang teeth + wall corners!
+// ============================================================================
+bool compress_right_mold_subproblem(
+    const std::vector<PieceProto>& protos,
+    const std::vector<PairProto>& pairs,
+    const std::vector<ItemSpecTF>& frozen_bulk,
+    double seam_window_span,
+    double W_sheet,
+    double L_target_world,
+    int k_free_sets,
+    double sub_budget_sec,
+    bool enable_pocket_teleport,
+    const Timer& global_timer,
+    FastRNG& rng,
+    std::vector<ItemSpecTF>& out_free_world,
+    double& out_world_max_x) {
+    out_free_world.clear();
+    if (frozen_bulk.empty() || k_free_sets <= 0 || global_timer.past_reserve(0.95)) return false;
+
+    double bulk_max_x = 0.0;
+    std::vector<AABB> bulk_boxes(frozen_bulk.size());
+    for (size_t i = 0; i < frozen_bulk.size(); ++i) {
+        AABB loc = rotated_local_aabb(protos[frozen_bulk[i].type_idx], frozen_bulk[i].tf.theta, false);
+        bulk_boxes[i] = {frozen_bulk[i].tf.x + loc.min_x, frozen_bulk[i].tf.y + loc.min_y,
+                         frozen_bulk[i].tf.x + loc.max_x, frozen_bulk[i].tf.y + loc.max_y};
+        if (bulk_boxes[i].max_x > bulk_max_x) bulk_max_x = bulk_boxes[i].max_x;
+    }
+
+    // Any item with max_x < x_origin - 5.0 cannot touch free items inside [x_origin, inf) (g_eff ~ 1.0 mm < 5.0 mm!)
+    const double x_origin = std::max(0.0, bulk_max_x - std::max(260.0, seam_window_span + 35.0));
+    const double L_target_sub = std::max(60.0, L_target_world - x_origin);
+    const double L_init_sub = L_target_sub + 1800.0;
+
+    CDE sub_cde;
+    sub_cde.init(protos, L_init_sub, W_sheet, false, false, kTightGapEff);
+    for (size_t i = 0; i < frozen_bulk.size(); ++i) {
+        if (bulk_boxes[i].max_x < x_origin - 5.0) continue;
+        Transform2D stf = frozen_bulk[i].tf;
+        stf.x -= x_origin;
+        sub_cde.add_ghost_item(frozen_bulk[i].type_idx, stf, false);
+    }
+
+    double sub_mx = 0.0;
+    if (greedy_append_sets(sub_cde, pairs, k_free_sets, global_timer, sub_mx) < k_free_sets) {
+        return false;
+    }
+    sub_mx = compact_left_feasible(sub_cde, 2, &global_timer);
+
+    {
+        BarrierVBDConfig vcfg;
+        vcfg.num_passes = 6;
+        vcfg.d_hat_init = 2.8;
+        vcfg.d_hat_final = 0.42;
+        vcfg.time_budget_ms = 45.0;
+        auto vs = barrier_vbd_compact(sub_cde, vcfg);
+        sub_mx = vs.final_max_x;
+    }
+
+    Timer sub_t(sub_budget_sec);
+    if (sub_mx > L_target_sub - 1e-4 && sub_budget_sec >= 0.12 && !global_timer.past_reserve(1.0)) {
+        double L_curr = sub_mx + 0.05;
+        sub_cde.set_length(L_curr + 15.0, false);
+        SeparationEngine sep(sub_cde, rng, enable_pocket_teleport);
+        double step_cap = std::clamp(0.38 * (L_curr - L_target_sub), 14.0, 75.0);
+        int backoffs = 0;
+        EvalBuffer eb;
+
+        while (L_curr > L_target_sub + 1e-5 && !sub_t.past_deadline(sub_budget_sec) && !global_timer.past_reserve(1.0)) {
+            double excess = L_curr - L_target_sub;
+            double step = (excess <= 18.0) ? excess : std::min(excess, step_cap);
+            double L_next = std::max(L_target_sub, L_curr - step);
+
+            std::vector<Transform2D> saved(sub_cde.items.size());
+            for (size_t i = 0; i < sub_cde.items.size(); ++i) saved[i] = sub_cde.items[i].tf;
+
+            sub_cde.set_length(L_next, false);
+            bool clamp_ok = true;
+            for (size_t i = 0; i < sub_cde.items.size(); ++i) {
+                if (!sub_cde.items[i].active) continue;
+                Transform2D tf = saved[i];
+                if (sub_cde.items[i].aabb.max_x > L_next - sub_cde.bound_margin) {
+                    tf.x -= (sub_cde.items[i].aabb.max_x - (L_next - sub_cde.bound_margin - 0.05));
+                }
+                if (!sub_cde.clamp_to_container(sub_cde.items[i].type_idx, tf, eb.item)) {
+                    clamp_ok = false; break;
+                }
+                sub_cde.move_item(static_cast<int>(i), tf);
+            }
+
+            bool ok = false;
+            if (clamp_ok) {
+                sep.on_shrink_update(true);
+                double rem_b = std::max(0.08, sub_budget_sec - sub_t.elapsed());
+                ok = sep.separate(std::min(rem_b * 0.65, 0.55), global_timer, 70, excess <= 65.0);
+            }
+            if (ok) {
+                double mx = compact_left_feasible(sub_cde, 1, &global_timer);
+                BarrierVBDConfig vcfg;
+                vcfg.num_passes = 4;
+                vcfg.d_hat_init = 2.2;
+                vcfg.d_hat_final = 0.42;
+                vcfg.time_budget_ms = 28.0;
+                mx = barrier_vbd_compact(sub_cde, vcfg).final_max_x;
+                L_curr = std::min(L_next, mx + 0.02);
+                backoffs = 0;
+            } else {
+                sub_cde.set_length(L_curr + 2.0, false);
+                for (size_t i = 0; i < saved.size(); ++i) sub_cde.move_item(static_cast<int>(i), saved[i]);
+                step_cap = std::max(3.0, step * 0.45);
+                if (++backoffs >= 4) break;
+            }
+        }
+        sub_mx = 0.0;
+        for (const auto& it : sub_cde.items) {
+            if (it.active && it.aabb.max_x > sub_mx) sub_mx = it.aabb.max_x;
+        }
+    }
+
+    out_free_world.reserve(sub_cde.items.size());
+    double world_mx = bulk_max_x;
+    for (const auto& it : sub_cde.items) {
+        if (!it.active) continue;
+        Transform2D wtf = it.tf;
+        wtf.x += x_origin;
+        out_free_world.push_back({it.type_idx, wtf});
+        if (x_origin + it.aabb.max_x > world_mx) world_mx = x_origin + it.aabb.max_x;
+    }
+    out_world_max_x = world_mx;
+    return true;
+}
+
+bool solve_mold_matched_endcaps(
+    const ProblemInput& prob,
+    const std::vector<PieceProto>& protos,
+    const std::vector<PairProto>& pairs,
+    const std::vector<BestPeriodicTile>& all_tiles,
+    const SolverConfig& cfg,
+    const Timer& global_timer,
+    FastRNG& rng,
+    SharedState& shared,
+    bool verbose,
+    std::vector<ItemSpecTF>* out_plus1_seed = nullptr,
+    double* out_plus1_L = nullptr) {
+    if (!cfg.enable_mold_cap || !prob.obstacles.empty() || all_tiles.empty() || global_timer.past_reserve(1.1)) {
+        return false;
+    }
+    const int cur_best = shared.best_n.load(std::memory_order_relaxed);
+    if (cur_best <= 0 || cur_best >= shared.n_tight_ub) return false;
+    const int n_try = cur_best + 1;
+
+    double one_set_floor = 0.0;
+    for (const auto& pp : protos) one_set_floor += pp.quantity * pp.inflated_area;
+    one_set_floor /= std::max(1.0, prob.W);
+
+    std::vector<BestPeriodicTile> top_tiles = all_tiles;
+    std::sort(top_tiles.begin(), top_tiles.end(), [](const BestPeriodicTile& a, const BestPeriodicTile& b) {
+        return a.tile_util > b.tile_util;
+    });
+    if (top_tiles.size() > 3) top_tiles.resize(3);
+
+    const double pad = 5e-5;
+
+    auto evaluate_full_assembly = [&](std::vector<ItemSpecTF>&& full_items, double world_mx, const std::string& tag) -> bool {
+        if (world_mx <= prob.L - 1e-4) {
+            if (try_accept_solution(prob, protos, full_items, n_try, world_mx, tag, shared, verbose)) {
+                return true;
+            }
+        }
+        // Unfreeze the entire crystal + end-cap assembly for cooperative full-sheet Barrier-VBD relaxation!
+        if (world_mx <= prob.L + 210.0 && !global_timer.past_reserve(0.95)) {
+            CDE full_cde;
+            full_cde.init(protos, std::max(prob.L + 600.0, world_mx + 120.0), prob.W, false, false, kTightGapEff);
+            EvalBuffer eb;
+            bool ok_all = true;
+            for (const auto& it : full_items) {
+                if (!full_cde.is_feasible(it.type_idx, it.tf, -1, eb)) { ok_all = false; break; }
+                full_cde.add_item(it.type_idx, it.tf);
+            }
+            if (ok_all) {
+                double mx = compact_left_feasible(full_cde, 1, &global_timer);
+                BarrierVBDConfig vcfg;
+                vcfg.num_passes = 10;
+                vcfg.d_hat_init = 3.0;
+                vcfg.d_hat_final = 0.40;
+                vcfg.time_budget_ms = (mx - prob.L <= 110.0) ? 190.0 : 100.0;
+                mx = barrier_vbd_compact(full_cde, vcfg).final_max_x;
+                full_items.clear();
+                for (const auto& it : full_cde.items) {
+                    if (it.active) full_items.push_back({it.type_idx, it.tf});
+                }
+                world_mx = mx;
+                if (world_mx <= prob.L - 1e-4) {
+                    if (try_accept_solution(prob, protos, full_items, n_try, world_mx, tag + "+vbd", shared, verbose)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (out_plus1_seed && out_plus1_L && world_mx < *out_plus1_L) {
+            *out_plus1_L = world_mx;
+            *out_plus1_seed = std::move(full_items);
+        }
+        return false;
+    };
+
+    for (const auto& tile : top_tiles) {
+        if (!tile.valid || tile.k_sets <= 0 || tile.items.empty() || global_timer.past_reserve(1.1)) break;
+        if (shared.best_n.load(std::memory_order_relaxed) >= n_try) return true;
+        const int kc = tile.k_sets;
+
+        // Mode A: Right Mold-Matched End-Cap (k_L = 0, k_R in {1, 2})
+        for (int k_R : {1, 2}) {
+            if (n_try <= k_R || (n_try - k_R) % kc != 0) continue;
+            int r_bulk = (n_try - k_R) / kc;
+            if (r_bulk <= 0) continue;
+
+            UnrollResult ur = tile.is_p2
+                                  ? unroll_frieze_p2_items(protos, tile.items, tile.dx, kc, 1e9, prob.W, r_bulk, cfg.enable_multiperiod)
+                                  : unroll_periodic_items(protos, tile.items, tile.dx, kc, 1e9, r_bulk);
+            if (ur.items.empty()) continue;
+            // Fast area-overhang pruning: skip if bulk + minimum possible right-cap length is way over sheet L
+            if (ur.max_x + k_R * one_set_floor * 0.85 - ur.overhang > prob.L + 220.0) continue;
+
+            std::vector<ItemSpecTF> right_free;
+            double world_mx = 0.0;
+            double sub_b = std::clamp(global_timer.remaining() * 0.14, 0.18, 0.55);
+            if (compress_right_mold_subproblem(
+                    protos, pairs, ur.items, std::max(ur.span, tile.dx), prob.W, prob.L,
+                    k_R, sub_b, cfg.enable_pocket_teleport, global_timer, rng, right_free, world_mx)) {
+                std::vector<ItemSpecTF> full = ur.items;
+                full.insert(full.end(), right_free.begin(), right_free.end());
+                if (evaluate_full_assembly(std::move(full), world_mx, "mold_endcap")) return true;
+            }
+        }
+
+        // Mode B: Dual Left (180-deg SO(2) Mold) + Right Mold-Cap when crystal overhang is large (> 32 mm)
+        for (int k_R : {1, 2}) {
+            const int k_L = 1;
+            if (n_try <= k_L + k_R || (n_try - k_L - k_R) % kc != 0) continue;
+            int r_bulk = (n_try - k_L - k_R) / kc;
+            if (r_bulk < 1 || global_timer.past_reserve(1.2)) continue;
+
+            UnrollResult ur = tile.is_p2
+                                  ? unroll_frieze_p2_items(protos, tile.items, tile.dx, kc, 1e9, prob.W, r_bulk, cfg.enable_multiperiod)
+                                  : unroll_periodic_items(protos, tile.items, tile.dx, kc, 1e9, r_bulk);
+            if (ur.items.empty() || ur.overhang < 32.0) continue;
+            if (ur.max_x + (k_L + k_R) * one_set_floor * 0.82 - ur.overhang > prob.L + 240.0) continue;
+
+            // Stage 1: Map bulk via exact 180-deg SO(2) rotation around (X_ref/2, W/2) so LEFT seam becomes RIGHT seam!
+            const double X_ref = ur.max_x + 10.0;
+            std::vector<ItemSpecTF> rot_bulk;
+            rot_bulk.reserve(ur.items.size());
+            for (const auto& it : ur.items) {
+                double nt = protos[it.type_idx].is_circle ? 0.0 : wrap_angle(it.tf.theta + kPi);
+                rot_bulk.push_back({it.type_idx, {X_ref - it.tf.x, prob.W - it.tf.y, nt}});
+            }
+            std::vector<ItemSpecTF> left_rot_free;
+            double left_rot_mx = 0.0;
+            double sub_bL = std::clamp(global_timer.remaining() * 0.10, 0.14, 0.35);
+            // Target tightest possible left cap close to X_ref
+            if (!compress_right_mold_subproblem(
+                    protos, pairs, rot_bulk, std::max(ur.span, tile.dx), prob.W,
+                    X_ref + std::max(40.0, one_set_floor * 0.70), k_L, sub_bL,
+                    cfg.enable_pocket_teleport, global_timer, rng, left_rot_free, left_rot_mx)) {
+                continue;
+            }
+            // Inverse 180-deg SO(2) back to world coordinates & shift flush to x = pad!
+            double min_world_x = pad;
+            std::vector<ItemSpecTF> left_plus_bulk;
+            left_plus_bulk.reserve(left_rot_free.size() + ur.items.size());
+            for (const auto& it : left_rot_free) {
+                double nt = protos[it.type_idx].is_circle ? 0.0 : wrap_angle(it.tf.theta + kPi);
+                Transform2D wtf{X_ref - it.tf.x, prob.W - it.tf.y, nt};
+                AABB loc = rotated_local_aabb(protos[it.type_idx], wtf.theta, false);
+                min_world_x = std::min(min_world_x, wtf.x + loc.min_x);
+                left_plus_bulk.push_back({it.type_idx, wtf});
+            }
+            for (const auto& it : ur.items) left_plus_bulk.push_back(it);
+            const double shift_r = pad - min_world_x;
+            for (auto& it : left_plus_bulk) it.tf.x += shift_r;
+
+            // Stage 2: Right Mold-Matched End-Cap on the shifted (Left-Cap + Bulk) assembly!
+            std::vector<ItemSpecTF> right_free;
+            double world_mx = 0.0;
+            double sub_bR = std::clamp(global_timer.remaining() * 0.12, 0.16, 0.45);
+            if (compress_right_mold_subproblem(
+                    protos, pairs, left_plus_bulk, std::max(ur.span, tile.dx), prob.W, prob.L,
+                    k_R, sub_bR, cfg.enable_pocket_teleport, global_timer, rng, right_free, world_mx)) {
+                left_plus_bulk.insert(left_plus_bulk.end(), right_free.begin(), right_free.end());
+                if (evaluate_full_assembly(std::move(left_plus_bulk), world_mx, "mold_dual_endcap")) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Pillar 4B: Defect-Zone Crystal Bridging (for localized fabric defect obstacles!)
+// Unrolls a defect-free Frieze crystal across [0, prob.L], excises ONLY the
+// complete-kit crystal slices overlapping defect polygons, and packs free kits
+// tightly into the excised defect gaps + right tail around prob.obstacles!
+// ============================================================================
+void solve_defect_bridge_crystal(
+    const ProblemInput& prob,
+    const std::vector<PieceProto>& protos,
+    const std::vector<PairProto>& pairs,
+    const std::vector<BestPeriodicTile>& all_tiles,
+    const SolverConfig& cfg,
+    const Timer& global_timer,
+    SharedState& shared,
+    bool verbose) {
+    if (prob.obstacles.empty() || !cfg.enable_mold_cap || all_tiles.empty() || global_timer.past_reserve(1.2)) return;
+
+    std::vector<BestPeriodicTile> top_tiles = all_tiles;
+    std::sort(top_tiles.begin(), top_tiles.end(), [](const BestPeriodicTile& a, const BestPeriodicTile& b) {
+        return a.tile_util > b.tile_util;
+    });
+    if (top_tiles.size() > 2) top_tiles.resize(2);
+
+    const size_t n_per_set = [&]() {
+        size_t s = 0;
+        for (const auto& pp : protos) s += static_cast<size_t>(pp.quantity);
+        return s;
+    }();
+    if (n_per_set == 0) return;
+
+    for (const auto& tile : top_tiles) {
+        if (!tile.valid || tile.k_sets <= 0 || global_timer.past_reserve(1.2)) break;
+        const size_t slice_sz = static_cast<size_t>(tile.k_sets) * n_per_set;
+        if (tile.items.size() != slice_sz) continue;
+
+        UnrollResult ur = tile.is_p2
+                              ? unroll_frieze_p2_items(protos, tile.items, tile.dx, tile.k_sets, prob.L, prob.W, 0, cfg.enable_multiperiod)
+                              : unroll_periodic_items(protos, tile.items, tile.dx, tile.k_sets, prob.L, 0);
+        if (ur.M_copies <= 1 || ur.items.size() != static_cast<size_t>(ur.M_copies) * slice_sz) continue;
+
+        CDE bridge_cde;
+        bridge_cde.init(protos, prob.L, prob.W, false, false, kTightGapEff);
+        bridge_cde.set_obstacles_from_specs(prob.obstacles);
+        EvalBuffer eb;
+
+        int kept_sets = 0;
+        for (int c = 0; c < ur.M_copies; ++c) {
+            bool slice_ok = true;
+            const size_t base = static_cast<size_t>(c) * slice_sz;
+            for (size_t j = 0; j < slice_sz; ++j) {
+                const auto& it = ur.items[base + j];
+                if (!bridge_cde.is_feasible(it.type_idx, it.tf, -1, eb)) {
+                    slice_ok = false;
+                    break;
+                }
+            }
+            if (slice_ok) {
+                for (size_t j = 0; j < slice_sz; ++j) {
+                    const auto& it = ur.items[base + j];
+                    bridge_cde.add_item(it.type_idx, it.tf);
+                }
+                kept_sets += tile.k_sets;
+            }
+        }
+        if (kept_sets <= 0) continue;
+
+        double mx = 0.0;
+        for (const auto& it : bridge_cde.items) {
+            if (it.active && it.aabb.max_x > mx) mx = it.aabb.max_x;
+        }
+        // Pack free kits directly into the excised defect gaps and right tail, then VBD-polish + append again!
+        int extra1 = greedy_append_sets(bridge_cde, pairs, 6, global_timer, mx);
+        BarrierVBDConfig vcfg;
+        vcfg.num_passes = 6;
+        vcfg.d_hat_init = 2.8;
+        vcfg.d_hat_final = 0.42;
+        vcfg.time_budget_ms = 65.0;
+        vcfg.right_wall_L = prob.L;
+        mx = barrier_vbd_compact(bridge_cde, vcfg).final_max_x;
+        int extra2 = greedy_append_sets(bridge_cde, pairs, 3, global_timer, mx);
+        if (extra2 > 0) mx = compact_left_feasible(bridge_cde, 1, &global_timer);
+
+        int total_n = kept_sets + extra1 + extra2;
+        if (total_n > 0) {
+            std::vector<ItemSpecTF> out;
+            out.reserve(bridge_cde.items.size());
+            for (const auto& it : bridge_cde.items) {
+                if (it.active) out.push_back({it.type_idx, it.tf});
+            }
+            try_accept_solution(prob, protos, out, total_n, mx, "defect_bridge_crystal", shared, verbose);
+        }
+    }
+}
+
+
 void run_periodic_strategy(
     const ProblemInput& prob,
     const std::vector<PieceProto>& protos,
     const std::vector<PairProto>& pairs,
     const std::vector<PocketClusterProto>& clusters,
+    const SolverConfig& cfg,
     double A_set,
-    int n_naive_ub,
+    int n_ub,
     int k_sets,
     double budget_sec,
     const Timer& global_timer,
     FastRNG& rng,
     SharedState& shared,
     bool verbose,
-    bool use_p2 = false) {
-    if (!prob.obstacles.empty()) return; // Obstacles are non-periodic world polygons
+    bool use_p2 = false,
+    bool record_only = false) {
+    if (!prob.obstacles.empty() && !record_only) return;
     Timer local_t(budget_sec);
 
     double min_dx_floor = 0.0;
     for (const auto& pp : protos) min_dx_floor += pp.quantity * pp.inflated_area;
     min_dx_floor = (k_sets * min_dx_floor) / prob.W;
 
+    const bool do_cascade = (use_p2 && cfg.enable_cascade && k_sets <= 2 && budget_sec >= 2.2);
     const int max_starts = (budget_sec >= 12.0) ? 5 : 3;
-    const double explore_deadline = budget_sec * 0.80;
+    const double explore_deadline = budget_sec * (do_cascade ? 0.72 : 0.80);
+    const double p2_comp_deadline = budget_sec * (do_cascade ? 0.86 : 0.98);
 
     bool has_best_tile = false;
     double best_tile_dx = std::numeric_limits<double>::infinity();
@@ -3396,7 +4137,8 @@ void run_periodic_strategy(
     int last_full_unroll_n = -1;
     const double one_set_floor = std::max(1.0, min_dx_floor / std::max(1, k_sets));
 
-    auto unroll_and_record = [&](CDE& pcde, bool allow_unroll, bool force_full = false) -> bool {
+    auto unroll_and_record_ext = [&](CDE& pcde, int cur_k, bool cur_is_p2, const char* tag_prefix,
+                                     bool track_best_base, bool allow_unroll, bool force_full = false) -> bool {
         bool prev_outer = pcde.use_outer;
         if (prev_outer) pcde.set_use_outer(false);
 
@@ -3412,27 +4154,27 @@ void run_periodic_strategy(
             tile_vec.reserve(pcde.items.size());
             for (const auto& it : pcde.items) if (it.active) tile_vec.push_back({it.type_idx, it.tf});
 
-            if (pcde.L < best_tile_dx) {
+            if (track_best_base && pcde.L < best_tile_dx) {
                 has_best_tile = true;
                 best_tile_dx = pcde.L;
                 best_tile_items = tile_vec;
             }
 
-            double util = (k_sets * A_set) / (pcde.L * prob.W);
+            double util = (cur_k * A_set) / (pcde.L * prob.W);
             BestPeriodicTile tile_snap;
             tile_snap.valid = true;
-            tile_snap.k_sets = k_sets;
-            tile_snap.is_p2 = use_p2;
+            tile_snap.k_sets = cur_k;
+            tile_snap.is_p2 = cur_is_p2;
             tile_snap.dx = pcde.L;
             tile_snap.tile_util = util;
             tile_snap.g_eff = pcde.g_eff;
             tile_snap.items = tile_vec;
             shared.record_tile(tile_snap);
 
-            if (allow_unroll) {
-                UnrollResult ur = use_p2
-                                      ? unroll_frieze_p2_items(protos, tile_vec, pcde.L, k_sets, prob.L, prob.W, 0)
-                                      : unroll_periodic_items(protos, tile_vec, pcde.L, k_sets, prob.L, 0);
+            if (allow_unroll && !record_only && prob.obstacles.empty() && !global_timer.past_reserve(0.85)) {
+                UnrollResult ur = cur_is_p2
+                                      ? unroll_frieze_p2_items(protos, tile_vec, pcde.L, cur_k, prob.L, prob.W, 0, cfg.enable_multiperiod)
+                                      : unroll_periodic_items(protos, tile_vec, pcde.L, cur_k, prob.L, 0);
                 if (ur.n_total > 0) {
                     int cur_best = shared.best_n.load(std::memory_order_relaxed);
                     double rem_len = std::max(0.0, prob.L - ur.max_x);
@@ -3440,17 +4182,18 @@ void run_periodic_strategy(
                     bool direct_beat = (ur.n_total > cur_best) || (cur_best == 0);
                     bool tail_possible = (ur.n_total + max_tail > cur_best);
                     bool big_dx_drop = (last_full_unroll_dx > 1e17) ||
-                                       (pcde.L <= last_full_unroll_dx * 0.986) ||
+                                       ((pcde.L / cur_k) <= (last_full_unroll_dx * 0.986)) ||
                                        (ur.n_total > last_full_unroll_n);
+                    const bool large_sheet = (ur.items.size() > 340);
 
-                    if (force_full || direct_beat || (tail_possible && big_dx_drop)) {
-                        last_full_unroll_dx = pcde.L;
+                    if (force_full || direct_beat || (tail_possible && big_dx_drop && (!large_sheet || rem_len >= 0.75 * one_set_floor))) {
+                        last_full_unroll_dx = pcde.L / cur_k;
                         last_full_unroll_n = ur.n_total;
                         CDE flat_cde;
                         flat_cde.init(protos, prob.L, prob.W, false, false, pcde.g_eff);
                         for (const auto& it : ur.items) flat_cde.add_item(it.type_idx, it.tf);
-                        double final_max_x = compact_left_feasible(flat_cde, 1);
-                        if (force_full || tail_possible) {
+                        double final_max_x = compact_left_feasible(flat_cde, 1, &global_timer);
+                        if ((force_full || tail_possible) && (!large_sheet || force_full) && !global_timer.past_reserve(0.95)) {
                             BarrierVBDConfig vcfg;
                             vcfg.num_passes = force_full ? 6 : 4;
                             vcfg.d_hat_init = 2.4;
@@ -3462,10 +4205,13 @@ void run_periodic_strategy(
                         }
                         int extra = 0;
                         int t_extra = 0;
-                        if (force_full || tail_possible || direct_beat) {
-                            extra = greedy_append_sets(flat_cde, pairs, 4, global_timer, final_max_x);
+                        if ((force_full || tail_possible || direct_beat) &&
+                            (prob.L - final_max_x >= 0.72 * one_set_floor) &&
+                            !global_timer.past_reserve(1.0)) {
+                            int cap_tail = large_sheet ? 2 : 4;
+                            extra = greedy_append_sets(flat_cde, pairs, cap_tail, global_timer, final_max_x);
                             t_extra = try_tshape_tail_sets(prob, protos, flat_cde, final_max_x, global_timer);
-                            if (extra + t_extra > 0) final_max_x = compact_left_feasible(flat_cde, 1);
+                            if (extra + t_extra > 0) final_max_x = compact_left_feasible(flat_cde, 1, &global_timer);
                         }
                         std::vector<ItemSpecTF> full_items;
                         full_items.reserve(flat_cde.items.size());
@@ -3473,7 +4219,7 @@ void run_periodic_strategy(
                             if (it.active) full_items.push_back({it.type_idx, it.tf});
                         }
                         int n_cand = ur.n_total + extra + t_extra;
-                        std::string tag = (use_p2 ? "frieze_p2_k" : "periodic_k") + std::to_string(k_sets) +
+                        std::string tag = std::string(tag_prefix) + std::to_string(cur_k) +
                                           (extra > 0 ? ("+tail" + std::to_string(extra)) : "") +
                                           (t_extra > 0 ? ("+tshape" + std::to_string(t_extra)) : "");
                         try_accept_solution(prob, protos, full_items, n_cand, final_max_x, tag, shared, verbose);
@@ -3483,6 +4229,11 @@ void run_periodic_strategy(
         }
         if (prev_outer) pcde.set_use_outer(true);
         return tile_ok;
+    };
+
+    auto unroll_and_record = [&](CDE& pcde, bool allow_unroll, bool force_full = false) -> bool {
+        return unroll_and_record_ext(
+            pcde, k_sets, use_p2, use_p2 ? "frieze_p2_k" : "periodic_k", true, allow_unroll, force_full);
     };
 
     // Helper: shrink periodic tile via Vertical Split-Axis Shift (seam-preserving for both p1 & p2!)
@@ -3522,10 +4273,10 @@ void run_periodic_strategy(
     };
 
     // ========================================================================
-    // Phase A: Exploration (80% of local budget, multi-start)
+    // Phase A: Multi-Start Exploration (Multi-Period Shingling Winding Enabled!)
     // ========================================================================
-    for (int run_idx = 0; run_idx < max_starts && !local_t.past_deadline(explore_deadline) && !global_timer.past_reserve(1.5); ++run_idx) {
-        if (shared.best_n.load(std::memory_order_relaxed) >= n_naive_ub) break;
+    for (int run_idx = 0; run_idx < max_starts && !local_t.past_deadline(explore_deadline) && !global_timer.past_reserve(1.4); ++run_idx) {
+        if (!record_only && shared.best_n.load(std::memory_order_relaxed) >= n_ub) break;
 
         std::vector<ItemSpecTF> init_items;
         double init_max_x = std::numeric_limits<double>::infinity();
@@ -3552,16 +4303,20 @@ void run_periodic_strategy(
             AABB loc = rotated_local_aabb(protos[it.type_idx], it.tf.theta, true);
             if (loc.width() > max_item_w) max_item_w = loc.width();
         }
-        double width_floor = use_p2 ? (max_item_w / 1.80 + kDefaultGapEff + 4.0)
-                                    : (max_item_w + kDefaultGapEff + 6.0);
+        double width_floor = cfg.enable_multiperiod
+                                 ? (min_dx_floor * 1.02)
+                                 : (use_p2 ? (max_item_w / 1.80 + kDefaultGapEff + 4.0)
+                                           : (max_item_w + kDefaultGapEff + 6.0));
         double dx_curr = std::max(init_max_x + kDefaultGapEff + 3.0, width_floor);
 
         CDE pcde;
         pcde.init(protos, dx_curr, prob.W, true, true, kDefaultGapEff, use_p2);
+        pcde.allow_multiperiod_winding = cfg.enable_multiperiod;
+        pcde.set_max_periodic_span(prob.L - 1.0);
         for (const auto& it : init_items) pcde.add_item(it.type_idx, it.tf);
 
-        SeparationEngine sep(pcde, rng);
-        if (use_p2 && !sep.is_zero_collision()) {
+        SeparationEngine sep(pcde, rng, cfg.enable_pocket_teleport);
+        if (!sep.is_zero_collision()) {
             sep.separate(1.0, global_timer, 50, false);
         }
 
@@ -3572,8 +4327,8 @@ void run_periodic_strategy(
         int backoffs = 0;
         int step_num = 0;
 
-        while (!local_t.past_deadline(explore_deadline) && !global_timer.past_reserve(1.5)) {
-            if (shared.best_n.load(std::memory_order_relaxed) >= n_naive_ub) break;
+        while (!local_t.past_deadline(explore_deadline) && !global_timer.past_reserve(1.4)) {
+            if (!record_only && shared.best_n.load(std::memory_order_relaxed) >= n_ub) break;
             if (dx_curr <= min_dx_floor * 1.002) break;
 
             bool near_floor = (dx_curr < min_dx_floor * 1.18);
@@ -3591,8 +4346,6 @@ void run_periodic_strategy(
             double saved_dx = dx_curr;
 
             double target_dx = std::max(min_dx_floor * 1.0005, dx_curr * (1.0 - shrink_frac));
-            // Alternate Vertical Split-Axis Shift (preserves left/right interlocking & seams!)
-            // with proportional x-scale.
             bool use_split = ((step_num & 1) == 0 && backoffs <= 2);
             double split_pos = (step_num % 4 == 0)
                                    ? (0.5 * saved_dx)
@@ -3651,31 +4404,29 @@ void run_periodic_strategy(
     }
 
     // ========================================================================
-    // Phase B: Sparrow Dedicated Compression Phase (final 20% of local budget)
-    // Restores single best feasible tile s*, exact geometry + tight gap,
-    // random vertical split-axis micro-shrinks (0.55% -> 0.05%) to harvest
-    // the final millimeters needed to cross +1 set unroll thresholds!
+    // Phase B: Sparrow Dedicated Compression Phase on Base Crystal
     // ========================================================================
     if (has_best_tile && best_tile_dx > min_dx_floor * 1.001 &&
-        shared.best_n.load(std::memory_order_relaxed) < n_naive_ub &&
-        !local_t.past_reserve(0.35) && !global_timer.past_reserve(1.5)) {
+        (record_only || shared.best_n.load(std::memory_order_relaxed) < n_ub) &&
+        !local_t.past_deadline(p2_comp_deadline) && !global_timer.past_reserve(1.4)) {
 
         double dx_curr = best_tile_dx;
         CDE pcde;
         pcde.init(protos, dx_curr, prob.W, true, false, kTightGapEff, use_p2);
+        pcde.allow_multiperiod_winding = cfg.enable_multiperiod;
+        pcde.set_max_periodic_span(prob.L - 1.0);
         for (const auto& it : best_tile_items) pcde.add_item(it.type_idx, it.tf);
-        SeparationEngine sep(pcde, rng);
+        SeparationEngine sep(pcde, rng, cfg.enable_pocket_teleport);
 
         const double comp_start = local_t.elapsed();
-        const double comp_span = std::max(0.4, (budget_sec - 0.25) - comp_start);
+        const double comp_span = std::max(0.35, p2_comp_deadline - comp_start);
         int comp_backoffs = 0;
 
-        while (!local_t.past_reserve(0.25) && !global_timer.past_reserve(1.5)) {
-            if (shared.best_n.load(std::memory_order_relaxed) >= n_naive_ub) break;
+        while (!local_t.past_deadline(p2_comp_deadline) && !local_t.past_reserve(0.25) && !global_timer.past_reserve(1.4)) {
+            if (!record_only && shared.best_n.load(std::memory_order_relaxed) >= n_ub) break;
             if (dx_curr <= min_dx_floor * 1.0008) break;
 
             double frac_done = std::clamp((local_t.elapsed() - comp_start) / comp_span, 0.0, 1.0);
-            // Linearly decaying micro-shrink ratio matching Sparrow Compression Phase
             double r_c = 0.0055 * (1.0 - frac_done) + 0.0006 * frac_done;
             if (comp_backoffs > 0) r_c *= std::pow(0.65, std::min(comp_backoffs, 4));
             r_c = std::max(0.0004, r_c);
@@ -3701,7 +4452,8 @@ void run_periodic_strategy(
             bool ok = false;
             if (all_inside) {
                 sep.on_shrink_update(true);
-                double step_budget = std::clamp(local_t.remaining() * 0.45, 0.4, 3.0);
+                double rem_comp = std::max(0.25, p2_comp_deadline - local_t.elapsed());
+                double step_budget = std::clamp(rem_comp * 0.48, 0.35, 2.8);
                 ok = sep.separate(step_budget, global_timer, 120, true);
             }
 
@@ -3721,36 +4473,168 @@ void run_periodic_strategy(
                 pcde.set_length(saved_dx, true);
                 for (size_t i = 0; i < saved_tfs.size(); ++i) pcde.move_item(static_cast<int>(i), saved_tfs[i]);
                 comp_backoffs++;
-                if (comp_backoffs >= 5) break;
+                if (comp_backoffs >= (do_cascade ? 4 : 5)) break;
             }
         }
-        // Final guaranteed full VBD + tail + T-shape unroll on the tightest tile!
         if (!global_timer.past_reserve(1.2)) {
             unroll_and_record(pcde, true, true);
         }
     } else if (has_best_tile && !global_timer.past_reserve(1.2)) {
         CDE pcde;
         pcde.init(protos, best_tile_dx, prob.W, true, false, kTightGapEff, use_p2);
+        pcde.allow_multiperiod_winding = cfg.enable_multiperiod;
+        pcde.set_max_periodic_span(prob.L - 1.0);
         for (const auto& it : best_tile_items) pcde.add_item(it.type_idx, it.tf);
         unroll_and_record(pcde, true, true);
+    }
+
+    // ========================================================================
+    // Phase C: Palais Symmetry-Breaking Cascade p2(k, dx*) -> p1(2k, 2*dx*)!
+    // Exact index-2 normal subgroup lift Gamma_p1(2*dx*) <| Gamma_p2(dx*) with
+    // zero initial overlaps, followed by antisymmetric normal-bundle kicks
+    // (delta_y1 = +delta_y0, delta_theta1 = -delta_theta0, asymmetric split_pos)
+    // to escape Palais symmetric saddle submanifolds and cross y = W/2!
+    // ========================================================================
+    if (do_cascade && has_best_tile &&
+        (record_only || shared.best_n.load(std::memory_order_relaxed) < n_ub) &&
+        !local_t.past_reserve(0.30) && !global_timer.past_reserve(1.3)) {
+        const int k_lift = 2 * k_sets;
+        const double T_floor = 2.0 * min_dx_floor;
+        double T_curr = 2.0 * best_tile_dx;
+
+        CDE lift_cde;
+        lift_cde.init(protos, T_curr, prob.W, true, false, kTightGapEff, false /* pure Frieze p1! */);
+        lift_cde.allow_multiperiod_winding = cfg.enable_multiperiod;
+        lift_cde.set_max_periodic_span(prob.L - 1.0);
+
+        for (const auto& it : best_tile_items) {
+            // Copy 0 (even coset)
+            lift_cde.add_item(it.type_idx, it.tf);
+            // Copy 1 (odd 180-deg half-turn coset sigma_dx*(it))
+            double nt = protos[it.type_idx].is_circle ? 0.0 : wrap_angle(it.tf.theta + kPi);
+            Transform2D tf1{T_curr - it.tf.x, prob.W - it.tf.y, nt};
+            lift_cde.add_item(it.type_idx, tf1);
+        }
+
+        SeparationEngine lift_sep(lift_cde, rng, cfg.enable_pocket_teleport);
+        if (!lift_sep.is_zero_collision()) {
+            lift_sep.separate(0.35, global_timer, 45, true);
+        }
+        if (lift_sep.is_zero_collision()) {
+            unroll_and_record_ext(lift_cde, k_lift, false, "frieze_cascade_k", false, true, false);
+        }
+
+        const double casc_start = local_t.elapsed();
+        const double casc_span = std::max(0.35, (budget_sec - 0.20) - casc_start);
+        int casc_backoffs = 0;
+        int casc_step = 0;
+        EvalBuffer eb;
+
+        while (!local_t.past_reserve(0.20) && !global_timer.past_reserve(1.3)) {
+            if (!record_only && shared.best_n.load(std::memory_order_relaxed) >= n_ub) break;
+            if (T_curr <= T_floor * 1.0006) break;
+
+            double frac_done = std::clamp((local_t.elapsed() - casc_start) / casc_span, 0.0, 1.0);
+            double r_c = 0.0075 * (1.0 - frac_done) + 0.0008 * frac_done;
+            if (casc_backoffs > 0) r_c *= std::pow(0.60, std::min(casc_backoffs, 4));
+            r_c = std::max(0.0004, r_c);
+
+            double target_T = std::max(T_floor * 1.0003, T_curr * (1.0 - r_c));
+            if (T_curr - target_T < 0.10) break;
+
+            std::vector<Transform2D> saved_tfs(lift_cde.items.size());
+            std::vector<double> saved_cx(lift_cde.items.size());
+            for (size_t i = 0; i < lift_cde.items.size(); ++i) {
+                saved_tfs[i] = lift_cde.items[i].tf;
+                saved_cx[i] = 0.5 * (lift_cde.items[i].aabb.min_x + lift_cde.items[i].aabb.max_x);
+            }
+            double saved_T = T_curr;
+
+            // Asymmetric split_pos away from T/2 breaks p2 seam conjugacy immediately!
+            double split_pos = ((casc_step & 1) == 0)
+                                   ? rng.uniform(0.12 * saved_T, 0.43 * saved_T)
+                                   : rng.uniform(0.57 * saved_T, 0.88 * saved_T);
+            casc_step++;
+
+            bool all_inside = apply_periodic_shrink(lift_cde, saved_tfs, saved_cx, saved_T, target_T, true, split_pos);
+            if (!all_inside) {
+                all_inside = apply_periodic_shrink(lift_cde, saved_tfs, saved_cx, saved_T, target_T, false, 0.5 * saved_T);
+            }
+
+            // Inject Palais antisymmetric normal-bundle kick N(Fix(Sigma)): (dy_1 = +dy_0, dth_1 = -dth_0)
+            // on midline-adjacent pairs (|y - W/2| < 0.24 * W) so midline self-blocking escapes across y = W/2!
+            if (all_inside && casc_backoffs <= 2) {
+                const double kick_amp = std::min(7.5, 0.40 * (saved_T - target_T) + 1.4);
+                for (size_t idx = 0; idx + 1 < lift_cde.items.size(); idx += 2) {
+                    double cy0 = 0.5 * (lift_cde.items[idx].aabb.min_y + lift_cde.items[idx].aabb.max_y);
+                    if (std::fabs(cy0 - 0.5 * prob.W) > 0.24 * prob.W) continue;
+                    double dy = rng.uniform(-kick_amp, kick_amp);
+                    double dth = rng.uniform(-0.032, 0.032);
+                    Transform2D t0 = lift_cde.items[idx].tf;
+                    Transform2D t1 = lift_cde.items[idx + 1].tf;
+                    t0.y += dy;
+                    t1.y += dy; // Same y-direction => antisymmetric wrt half-turn sigma!
+                    if (!protos[lift_cde.items[idx].type_idx].is_circle) {
+                        t0.theta = wrap_angle(t0.theta + dth);
+                        t1.theta = wrap_angle(t1.theta - dth); // Opposite rotation => antisymmetric wrt d(sigma) = diag(-1,-1,+1)!
+                    }
+                    if (lift_cde.clamp_to_container(lift_cde.items[idx].type_idx, t0, eb.item) &&
+                        lift_cde.clamp_to_container(lift_cde.items[idx + 1].type_idx, t1, eb.item)) {
+                        lift_cde.move_item(static_cast<int>(idx), t0);
+                        lift_cde.move_item(static_cast<int>(idx + 1), t1);
+                    }
+                }
+            }
+
+            bool ok = false;
+            if (all_inside) {
+                lift_sep.on_shrink_update(true);
+                double step_budget = std::clamp(local_t.remaining() * 0.48, 0.35, 2.8);
+                ok = lift_sep.separate(step_budget, global_timer, 115, true);
+            }
+
+            if (ok) {
+                T_curr = target_T;
+                casc_backoffs = 0;
+                if (verbose) {
+                    double tile_util = (k_lift * A_set) / (T_curr * prob.W);
+                    std::lock_guard<std::mutex> lk(shared.mtx);
+                    std::cerr << "  [P2->P1 CASCADE k=" << k_lift << "] T=" << std::fixed << std::setprecision(1)
+                              << T_curr << " (dx_eq=" << (0.5 * T_curr) << " vs p2=" << best_tile_dx
+                              << ") tile_util=" << std::setprecision(2) << (tile_util * 100.0)
+                              << "% (t=" << global_timer.elapsed() << "s)\n";
+                }
+                unroll_and_record_ext(lift_cde, k_lift, false, "frieze_cascade_k", false, true, false);
+            } else {
+                lift_cde.set_length(saved_T, true);
+                for (size_t i = 0; i < saved_tfs.size(); ++i) lift_cde.move_item(static_cast<int>(i), saved_tfs[i]);
+                casc_backoffs++;
+                if (casc_backoffs >= 5) break;
+            }
+        }
+        if (T_curr < 2.0 * best_tile_dx - 0.15 && !global_timer.past_reserve(1.1)) {
+            unroll_and_record_ext(lift_cde, k_lift, false, "frieze_cascade_k", false, true, true);
+        }
     }
 }
 
 // ============================================================================
-// Phase 2 V6: Multi-Tile + Pocket-Clustered Seed Race + Persistent GLS +
-// Two-Stage 3D Nelder-Mead + Safe Exact Tightening (breaks 25s stagnation!)
+// Phase 2: Multi-Tile + Mold-Cap + Pocket-Clustered Seed Race + Persistent GLS +
+// Barrier-VBD + Periodic/Flat Convex-Deficiency Pocket Teleportation
 // ============================================================================
 bool try_push_plus_one(
     const ProblemInput& prob,
     const std::vector<PieceProto>& protos,
     const std::vector<PairProto>& pairs,
     const std::vector<PocketClusterProto>& clusters,
+    const SolverConfig& cfg,
     SharedState& shared,
     const Timer& global_timer,
     FastRNG& rng,
     bool verbose,
     int attempt_idx) {
     BestSolution snap = shared.snapshot_best();
+    if (snap.n >= shared.n_tight_ub) return false;
     const int n_try = snap.n + 1;
     double L_ext = std::max(prob.L + 2800.0, snap.max_x + 2800.0);
 
@@ -3772,7 +4656,7 @@ bool try_push_plus_one(
         for (const auto& it : snap.items) c1.add_item(it.type_idx, it.tf);
         double mx = 0.0;
         if (greedy_append_sets(c1, pairs, 1, global_timer, mx) >= 1) {
-            mx = compact_left_feasible(c1, 2);
+            mx = compact_left_feasible(c1, 2, &global_timer);
             if (mx < best_L) {
                 best_L = mx;
                 seed_tag = "append";
@@ -3802,8 +4686,6 @@ bool try_push_plus_one(
     }
 
     // Seed 2B: Core-Skeleton + Void-Filler Two-Stage Decomposition (for skewed garment sets!)
-    // Stage 1: pack Core Skeleton (area >= 0.22 * max_area) -> Barrier-VBD snap tightly
-    // Stage 2: pack Small Void-Fillers directly into residual skeleton cavities -> Barrier-VBD polish!
     if (try_init2 && (attempt_idx % 2 == 1) && protos.size() >= 4 && !global_timer.past_reserve(2.4)) {
         double max_a = 0.0, min_a = 1e18;
         int n_small_inst = 0, n_tot_inst = 0;
@@ -3852,7 +4734,7 @@ bool try_push_plus_one(
                 if (!sk_ok) break;
             }
             if (sk_ok && !global_timer.past_reserve(2.4)) {
-                compact_left_feasible(skel, 1);
+                compact_left_feasible(skel, 1, &global_timer);
                 BarrierVBDConfig vcfg;
                 vcfg.num_passes = 5;
                 vcfg.d_hat_init = 2.8;
@@ -3860,7 +4742,6 @@ bool try_push_plus_one(
                 vcfg.time_budget_ms = 55.0;
                 barrier_vbd_compact(skel, vcfg);
 
-                // Stage 2: Fill interior cavities with small trim/collar/pocket pieces!
                 std::vector<Pt> pockets = build_pocket_candidates(skel);
                 collect_contact_y_edges(skel, y_top, y_bot);
                 for (int tid : filler_types) {
@@ -3894,26 +4775,26 @@ bool try_push_plus_one(
         }
     }
 
-    // Seed 3: Unroll ALL recorded periodic tiles (p1 & Frieze p2, k=1..4) + greedy tail!
+    // Seed 3: Unroll ALL recorded periodic tiles (p1, Frieze p2, & cascade, k=1..4) + greedy tail!
     if (try_init3 && !global_timer.past_reserve(2.2)) {
         for (const auto& tile : all_tiles) {
             if (!tile.valid || tile.k_sets <= 0 || n_try < tile.k_sets) continue;
             int M_full = n_try / tile.k_sets;
             int rem_sets = n_try - M_full * tile.k_sets;
             UnrollResult ur = tile.is_p2
-                                  ? unroll_frieze_p2_items(protos, tile.items, tile.dx, tile.k_sets, L_ext, prob.W, M_full)
+                                  ? unroll_frieze_p2_items(protos, tile.items, tile.dx, tile.k_sets, L_ext, prob.W, M_full, cfg.enable_multiperiod)
                                   : unroll_periodic_items(protos, tile.items, tile.dx, tile.k_sets, L_ext, M_full);
             if (ur.items.empty()) continue;
             CDE c3;
             c3.init(protos, std::max(L_ext, ur.max_x + 2500.0), prob.W, false, false, kTightGapEff);
             for (const auto& it : ur.items) c3.add_item(it.type_idx, it.tf);
-            double mx3 = compact_left_feasible(c3, 1);
+            double mx3 = compact_left_feasible(c3, 1, &global_timer);
             bool ok3 = true;
             if (rem_sets > 0) {
                 if (greedy_append_sets(c3, pairs, rem_sets, global_timer, mx3) < rem_sets) ok3 = false;
             }
             if (ok3) {
-                mx3 = compact_left_feasible(c3, 2);
+                mx3 = compact_left_feasible(c3, 2, &global_timer);
                 if (mx3 < best_L) {
                     best_L = mx3;
                     seed_tag = (tile.is_p2 ? "frieze_p2_unroll_k" : "periodic_unroll_k") + std::to_string(tile.k_sets);
@@ -3923,18 +4804,85 @@ bool try_push_plus_one(
             }
         }
 
-        // Seed 4: Exact Seam-Aware Multi-Tile Transition DP (p1 + p2 + free 180-deg twins)!
-        if (all_tiles.size() >= 1 && !global_timer.past_reserve(2.2)) {
+        // Seed 4: Exact Seam-Aware 2-Hop Multi-Tile Transition DP (p1 + p2 + cascade + free 180-deg twins)!
+        if (!all_tiles.empty() && !global_timer.past_reserve(2.0)) {
             std::vector<ItemSpecTF> dp_seed;
             double dp_L = best_L;
             solve_multitile_transition_dp(
-                prob, protos, pairs, all_tiles, std::max(n_try + 1, snap.n + 2),
-                global_timer, shared, verbose, &dp_seed, &dp_L);
+                prob, protos, pairs, all_tiles, std::min(shared.n_tight_ub, std::max(n_try + 1, snap.n + 2)),
+                global_timer, shared, verbose, &dp_seed, &dp_L, cfg.enable_multiperiod);
             if (shared.best_n.load(std::memory_order_relaxed) >= n_try) return true;
             if (!dp_seed.empty() && dp_L < best_L) {
                 best_L = dp_L;
                 seed_tag = "mix_dp_unroll";
                 best_seed = std::move(dp_seed);
+            }
+        }
+
+        // Seed 5: Two-Stage Mold-Matched End-Cap Synthesis (direct win OR ultra-tight end-cap-molded n+1 seed!)
+        if (cfg.enable_mold_cap && !all_tiles.empty() &&
+            (cfg.time_limit >= 16.0 || (attempt_idx & 1) == 0) && !global_timer.past_reserve(1.9)) {
+            std::vector<ItemSpecTF> mold_seed;
+            double mold_L = best_L;
+            if (solve_mold_matched_endcaps(
+                    prob, protos, pairs, all_tiles, cfg, global_timer, rng, shared, verbose, &mold_seed, &mold_L)) {
+                return true;
+            }
+            if (shared.best_n.load(std::memory_order_relaxed) >= n_try) return true;
+            if (!mold_seed.empty() && mold_L < best_L) {
+                best_L = mold_L;
+                seed_tag = "mold_endcap_seed";
+                best_seed = std::move(mold_seed);
+            }
+        }
+    } else if (!prob.obstacles.empty() && cfg.enable_mold_cap && !all_tiles.empty() && !global_timer.past_reserve(2.0)) {
+        // Seed 3-Obs: Unroll top defect-free crystal across [0, L_ext], excise slices overlapping obstacles,
+        // and pack the missing rem_sets kits directly into the excised defect gaps + right tail!
+        size_t n_per_set = 0;
+        for (const auto& pp : protos) n_per_set += static_cast<size_t>(pp.quantity);
+        for (const auto& tile : all_tiles) {
+            if (!tile.valid || tile.k_sets <= 0 || n_per_set == 0) continue;
+            const size_t slice_sz = static_cast<size_t>(tile.k_sets) * n_per_set;
+            if (tile.items.size() != slice_sz) continue;
+            int M_try = (n_try + tile.k_sets - 1) / tile.k_sets + 2;
+            UnrollResult ur = tile.is_p2
+                                  ? unroll_frieze_p2_items(protos, tile.items, tile.dx, tile.k_sets, L_ext, prob.W, M_try, cfg.enable_multiperiod)
+                                  : unroll_periodic_items(protos, tile.items, tile.dx, tile.k_sets, L_ext, M_try);
+            if (ur.M_copies <= 0 || ur.items.size() != static_cast<size_t>(ur.M_copies) * slice_sz) continue;
+
+            CDE dc;
+            dc.init(protos, std::max(L_ext, ur.max_x + 1800.0), prob.W, false, false, kTightGapEff);
+            dc.set_obstacles_from_specs(prob.obstacles);
+            EvalBuffer eb;
+            int kept_sets = 0;
+            for (int c = 0; c < ur.M_copies && kept_sets + tile.k_sets <= n_try; ++c) {
+                bool slice_ok = true;
+                const size_t base = static_cast<size_t>(c) * slice_sz;
+                for (size_t j = 0; j < slice_sz; ++j) {
+                    if (!dc.is_feasible(ur.items[base + j].type_idx, ur.items[base + j].tf, -1, eb)) {
+                        slice_ok = false; break;
+                    }
+                }
+                if (slice_ok) {
+                    for (size_t j = 0; j < slice_sz; ++j) dc.add_item(ur.items[base + j].type_idx, ur.items[base + j].tf);
+                    kept_sets += tile.k_sets;
+                }
+            }
+            int rem_sets = n_try - kept_sets;
+            double mx_d = 0.0;
+            for (const auto& it : dc.items) if (it.active && it.aabb.max_x > mx_d) mx_d = it.aabb.max_x;
+            bool ok_d = true;
+            if (rem_sets > 0) {
+                if (greedy_append_sets(dc, pairs, rem_sets, global_timer, mx_d) < rem_sets) ok_d = false;
+            }
+            if (ok_d) {
+                mx_d = compact_left_feasible(dc, 1, &global_timer);
+                if (mx_d < best_L) {
+                    best_L = mx_d;
+                    seed_tag = "defect_crystal_seed";
+                    best_seed.clear();
+                    for (const auto& it : dc.items) if (it.active) best_seed.push_back({it.type_idx, it.tf});
+                }
             }
         }
     }
@@ -3958,6 +4906,8 @@ bool try_push_plus_one(
     bool is_tight_unroll = (seed_tag.rfind("periodic_unroll", 0) == 0 ||
                             seed_tag.rfind("frieze_p2_unroll", 0) == 0 ||
                             seed_tag == "mix_dp_unroll" ||
+                            seed_tag == "mold_endcap_seed" ||
+                            seed_tag == "defect_crystal_seed" ||
                             seed_tag == "core_void_vbd");
     bool start_outer = (!is_tight_unroll && (L_curr - prob.L) > 85.0);
     double start_gap = ((L_curr - prob.L) <= 120.0 || is_tight_unroll) ? kTightGapEff : kDefaultGapEff;
@@ -3966,7 +4916,6 @@ bool try_push_plus_one(
     for (const auto& it : best_seed) cde.add_item(it.type_idx, it.tf);
 
     // Pre-GLS Simultaneous Multi-Body 2D Rigid Barrier-VBD Compaction!
-    // Cooperatively slides & rotates ALL bodies simultaneously (breaks arches & periodicity!).
     if (!global_timer.past_reserve(1.5)) {
         BarrierVBDConfig vcfg;
         vcfg.num_passes = 10;
@@ -3996,7 +4945,7 @@ bool try_push_plus_one(
     const int N_items = static_cast<int>(cde.items.size());
 
     // Persistent SeparationEngine across shrink steps!
-    SeparationEngine sep(cde, rng);
+    SeparationEngine sep(cde, rng, cfg.enable_pocket_teleport);
 
     double shrink_cap = (N_items <= 120 && (L_curr - prob.L) > 250.0)
                             ? std::clamp(0.015 * L_curr, 35.0, 90.0)
@@ -4005,7 +4954,7 @@ bool try_push_plus_one(
     int backoffs = 0;
     EvalBuffer eb;
 
-    while (L_curr > prob.L + 1e-6 && !global_timer.past_reserve(1.5)) {
+    while (L_curr > prob.L + 1e-6 && !global_timer.past_reserve(1.4)) {
         if (shared.best_n.load(std::memory_order_relaxed) >= n_try) return false;
 
         double excess = L_curr - prob.L;
@@ -4018,9 +4967,6 @@ bool try_push_plus_one(
         double step = std::min(excess, shrink_cap);
         if (excess <= 16.0) step = excess;
 
-        // Sparrow Random Vertical Split-Axis Shift + Global Proportional Micro-Squeeze:
-        // When excess <= 240 mm on clean sheets, random vertical split-axis preserves BOTH left & right
-        // tightly-interlocked clusters and concentrates separation along a single vertical seam!
         bool use_split_axis = (prob.obstacles.empty() && excess <= 240.0 &&
                                ((backoffs == 0 && (attempt_idx % 2 == 0)) || backoffs == 1));
         bool use_micro_global = (!use_split_axis && prob.obstacles.empty() && excess <= 180.0 &&
@@ -4077,7 +5023,7 @@ bool try_push_plus_one(
             }
             if (!evicted.empty() && evicted.size() <= 35) {
                 for (int id : evicted) cde.remove_item(id);
-                compact_left_feasible(cde, 1);
+                compact_left_feasible(cde, 1, &global_timer);
 
                 std::sort(evicted.begin(), evicted.end(), [&](int a, int b) {
                     return protos[cde.items[a].type_idx].area > protos[cde.items[b].type_idx].area;
@@ -4120,8 +5066,8 @@ bool try_push_plus_one(
         }
 
         if (sep_ok) {
-            double mx = compact_left_feasible(cde, 1);
-            if (!cde.use_outer && mx > prob.L - 1e-4) {
+            double mx = compact_left_feasible(cde, 1, &global_timer);
+            if (!cde.use_outer && mx > prob.L - 1e-4 && !global_timer.past_reserve(1.3)) {
                 BarrierVBDConfig vcfg;
                 vcfg.num_passes = 4;
                 vcfg.d_hat_init = 2.4;
@@ -4149,7 +5095,7 @@ bool try_push_plus_one(
                     cde.set_gap_eff(kTightGapEff);
                     sep.on_shrink_update(false);
                     if (!sep.is_zero_collision()) {
-                        if (!sep.separate(std::min(5.0, global_timer.remaining() - 2.0), global_timer, 90, true)) {
+                        if (!sep.separate(std::min(5.0, global_timer.remaining() - 1.5), global_timer, 90, true)) {
                             L_curr = prob.L + 1.0;
                             continue;
                         }
@@ -4195,7 +5141,7 @@ void run_flat_constructive_portfolio(
     const std::vector<PieceProto>& protos,
     const std::vector<PairProto>& pairs,
     const std::vector<PocketClusterProto>& clusters,
-    int n_naive_ub,
+    int n_ub,
     double deadline_sec,
     int primary_order_mode,
     bool prefer_clusters,
@@ -4216,8 +5162,8 @@ void run_flat_constructive_portfolio(
 
         int batch_sz = 2;
         int total_sets = 0;
-        while (total_sets < n_naive_ub && (total_sets == 0 || !timer.past_deadline(deadline_sec))) {
-            int step_sets = std::min(batch_sz, n_naive_ub - total_sets);
+        while (total_sets < n_ub && (total_sets == 0 || !timer.past_deadline(deadline_sec))) {
+            int step_sets = std::min(batch_sz, n_ub - total_sets);
             std::vector<int> added_ids;
             bool ok = true;
             std::vector<Pt> pockets = build_pocket_candidates(cde);
@@ -4257,7 +5203,7 @@ void run_flat_constructive_portfolio(
             }
         }
         if (total_sets > 0) {
-            double max_x = compact_left_feasible(cde, 2);
+            double max_x = compact_left_feasible(cde, 2, &timer);
             std::vector<ItemSpecTF> placed;
             for (const auto& it : cde.items) if (it.active) placed.push_back({it.type_idx, it.tf});
             try_accept_solution(prob, protos, placed, total_sets, max_x, "flat_2set_seff", shared, verbose);
@@ -4289,10 +5235,10 @@ void run_flat_constructive_portfolio(
     variants.push_back({OrderMode::AREA_DESC, false, false, false, false, "flat_global_area_free"});
 
     for (const auto& v : variants) {
-        if (shared.best_n.load(std::memory_order_relaxed) >= n_naive_ub || timer.past_deadline(deadline_sec)) break;
+        if (shared.best_n.load(std::memory_order_relaxed) >= n_ub || timer.past_deadline(deadline_sec)) break;
         int n_probe = std::max(1, shared.best_n.load(std::memory_order_relaxed));
         const std::vector<PocketClusterProto>* cl_ptr = v.clusters ? &clusters : nullptr;
-        while (n_probe <= n_naive_ub && !timer.past_deadline(deadline_sec)) {
+        while (n_probe <= n_ub && !timer.past_deadline(deadline_sec)) {
             std::vector<ItemSpecTF> cand_items;
             double cand_mx = 0.0;
             bool ok = run_constructive_batch(
@@ -4319,8 +5265,10 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Usage: " << argv[0]
                   << " <input.json> <output.json> [--time SEC] [--seed U64]"
-                  << " [--mode auto|flat|periodic|baseline] [--threads N]"
-                  << " [--obstacles file.json] [--no-ml] [--dump-features] [--progress] [--verbose]\n";
+                  << " [--mode auto|flat|periodic|p2|baseline] [--ablation A0|A1|A2|A3|A4]"
+                  << " [--threads N] [--obstacles file.json] [--no-ml]"
+                  << " [--no-multiperiod] [--no-p2] [--no-cascade] [--no-pocket-teleport] [--no-mold-cap]"
+                  << " [--dump-features] [--progress] [--verbose]\n";
         return 1;
     }
 
@@ -4333,13 +5281,53 @@ int main(int argc, char** argv) {
         if (arg == "--time" && i + 1 < argc) cfg.time_limit = std::stod(argv[++i]);
         else if (arg == "--seed" && i + 1 < argc) cfg.seed = std::stoull(argv[++i]);
         else if (arg == "--mode" && i + 1 < argc) cfg.mode = argv[++i];
+        else if (arg == "--ablation" && i + 1 < argc) cfg.ablation = argv[++i];
         else if (arg == "--threads" && i + 1 < argc) cfg.threads = std::stoi(argv[++i]);
         else if (arg == "--force-k" && i + 1 < argc) cfg.force_k = std::stoi(argv[++i]);
         else if (arg == "--obstacles" && i + 1 < argc) cfg.obstacles_path = argv[++i];
         else if (arg == "--no-ml") cfg.use_ml = false;
+        else if (arg == "--no-multiperiod") cfg.enable_multiperiod = false;
+        else if (arg == "--no-p2") cfg.enable_p2 = false;
+        else if (arg == "--no-cascade") cfg.enable_cascade = false;
+        else if (arg == "--no-pocket-teleport") cfg.enable_pocket_teleport = false;
+        else if (arg == "--no-mold-cap") cfg.enable_mold_cap = false;
         else if (arg == "--dump-features") cfg.dump_features = true;
         else if (arg == "--progress") cfg.progress = true;
         else if (arg == "--verbose" || arg == "-v") cfg.verbose = true;
+    }
+
+    // Apply clean unconfounded 5-tier ablation presets if specified
+    if (cfg.ablation == "A0") {
+        cfg.mode = "flat";
+        cfg.enable_multiperiod = false;
+        cfg.enable_p2 = false;
+        cfg.enable_cascade = false;
+        cfg.enable_pocket_teleport = false;
+        cfg.enable_mold_cap = false;
+    } else if (cfg.ablation == "A1") {
+        cfg.enable_multiperiod = false;
+        cfg.enable_p2 = true;
+        cfg.enable_cascade = false;
+        cfg.enable_pocket_teleport = false;
+        cfg.enable_mold_cap = false;
+    } else if (cfg.ablation == "A2") {
+        cfg.enable_multiperiod = true;
+        cfg.enable_p2 = true;
+        cfg.enable_cascade = false;
+        cfg.enable_pocket_teleport = false;
+        cfg.enable_mold_cap = false;
+    } else if (cfg.ablation == "A3") {
+        cfg.enable_multiperiod = true;
+        cfg.enable_p2 = true;
+        cfg.enable_cascade = true;
+        cfg.enable_pocket_teleport = true;
+        cfg.enable_mold_cap = false;
+    } else if (cfg.ablation == "A4") {
+        cfg.enable_multiperiod = true;
+        cfg.enable_p2 = true;
+        cfg.enable_cascade = true;
+        cfg.enable_pocket_teleport = true;
+        cfg.enable_mold_cap = true;
     }
 
     Timer timer(cfg.time_limit);
@@ -4363,16 +5351,21 @@ int main(int argc, char** argv) {
     protos.reserve(T);
     double A_set = 0.0;
     double A_set_inf = 0.0;
+    double A_set_rigorous_lb = 0.0; // Cauchy-Crofton hull-perimeter Minkowski r0=0.499999 lower bound
     double D_feret_max = 0.0;
     double obb_wid_max = 0.0;
     bool impossible = (T == 0 || prob.L <= 0.0 || prob.W <= 0.0);
 
+    constexpr double kDilRadSafe = 0.499999; // Respects official checker 1e-6 mm tolerance!
     for (size_t i = 0; i < T; ++i) {
         protos.push_back(preprocess_piece(prob.pieces[i], static_cast<int>(i), prob.L, prob.W));
         const auto& pp = protos.back();
         if (pp.quantity > 0 && pp.valid_angles.empty()) impossible = true;
         A_set += pp.quantity * pp.area;
         A_set_inf += pp.quantity * pp.inflated_area;
+        double hull_perim = pp.is_circle ? (2.0 * kPi * pp.radius) : polygon_perimeter(pp.hull_verts);
+        double dil_lb = pp.area + kDilRadSafe * hull_perim + kPi * kDilRadSafe * kDilRadSafe;
+        A_set_rigorous_lb += pp.quantity * dil_lb;
         D_feret_max = std::max(D_feret_max, pp.calipers.d_feret);
         obb_wid_max = std::max(obb_wid_max, pp.calipers.obb_wid);
     }
@@ -4391,8 +5384,23 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const int n_naive_ub = static_cast<int>(std::floor((prob.L * prob.W) / A_set));
-    const int n_tight_est = static_cast<int>(std::floor(((prob.L + 1.0) * (prob.W + 1.0)) / A_set_inf));
+    double obs_area_in_sheet = 0.0;
+    for (const auto& ob : prob.obstacles) {
+        if (ob.vertices.size() >= 3) {
+            AABB b = polygon_aabb(ob.vertices);
+            if (b.min_x >= 0.0 && b.max_x <= prob.L && b.min_y >= 0.0 && b.max_y <= prob.W) {
+                obs_area_in_sheet += polygon_area(ob.vertices);
+            }
+        }
+    }
+
+    const int n_naive_ub = static_cast<int>(std::floor(std::max(0.0, prob.L * prob.W - obs_area_in_sheet) / A_set));
+    const int n_tight_est = static_cast<int>(std::floor(
+        std::max(0.0, (prob.L + 1.0) * (prob.W + 1.0) - obs_area_in_sheet) / std::max(1e-9, A_set_inf)));
+    const int n_rigorous_ub = std::min(
+        n_naive_ub,
+        static_cast<int>(std::floor(
+            std::max(0.0, (prob.L + 1.0) * (prob.W + 1.0) - obs_area_in_sheet) / std::max(1e-9, A_set_rigorous_lb))));
 
     // Precompute Dual 0-deg / 180-deg Pairs + Cross-Type Concavity Pocket Clusters
     std::vector<PairProto> pairs(T);
@@ -4427,65 +5435,86 @@ int main(int argc, char** argv) {
     if (cfg.mode == "baseline") num_threads = 1;
 
     RouterPlan plan = predict_router_plan(
-        feats, A_set_inf, obb_wid_max, D_feret_max, prob.W, n_naive_ub, !prob.obstacles.empty(), cfg.use_ml);
-    if (cfg.force_k > 0 && cfg.force_k <= n_naive_ub) {
+        feats, A_set_inf, obb_wid_max, D_feret_max, prob.W, n_rigorous_ub, !prob.obstacles.empty(), cfg.use_ml);
+    if (cfg.force_k > 0 && cfg.force_k <= n_rigorous_ub) {
         plan.periodic_k_order = {cfg.force_k};
         plan.prefer_periodic = true;
         plan.router_tag = "forced_k" + std::to_string(cfg.force_k);
     }
 
     if (cfg.verbose) {
-        std::cerr << "[INIT V7.3] L=" << prob.L << " W=" << prob.W << " types=" << T
+        std::cerr << "[INIT V8 FriezeCascade-MoldCap] L=" << prob.L << " W=" << prob.W << " types=" << T
                   << " inst=" << static_cast<int>(feats.n_inst)
                   << " A_set=" << std::fixed << std::setprecision(1) << A_set
-                  << " n_tight=" << n_tight_est << " pairs=" << n_pairs << "/" << T
-                  << " (0deg=" << n_zero_pairs << ") pockets=" << clusters.size()
+                  << " n_ub=" << n_rigorous_ub << " (est=" << n_tight_est << ", naive=" << n_naive_ub << ")"
+                  << " lambda=" << std::setprecision(2) << plan.lambda_tension
+                  << " pairs=" << n_pairs << "/" << T
+                  << " pockets=" << clusters.size()
                   << " obs=" << prob.obstacles.size() << " threads=" << num_threads
-                  << " router=" << plan.router_tag << " preproc=" << std::setprecision(3) << timer.elapsed() << "s\n";
+                  << " router=" << plan.router_tag
+                  << (cfg.ablation.empty() ? "" : (" abl=" + cfg.ablation))
+                  << " preproc=" << std::setprecision(3) << timer.elapsed() << "s\n";
     }
 
     SharedState shared;
     shared.progress = cfg.progress;
     shared.global_timer = &timer;
+    shared.n_tight_ub = n_rigorous_ub;
+
+    const bool do_defect_bridge = (!prob.obstacles.empty() && plan.allow_defect_bridge &&
+                                   cfg.enable_mold_cap && cfg.mode == "auto" && n_rigorous_ub >= 4);
 
     if (cfg.mode == "baseline") {
-        run_baseline_blf4(prob, protos, n_naive_ub, timer, shared, cfg.verbose);
+        run_baseline_blf4(prob, protos, n_rigorous_ub, timer, shared, cfg.verbose);
     } else if (num_threads <= 1) {
         // Clean sequential execution (1 thread)
         FastRNG rng(cfg.seed);
         const double p1a_deadline = std::min(14.0, cfg.time_limit * 0.25);
         if (cfg.mode == "auto" || cfg.mode == "flat") {
             run_flat_constructive_portfolio(
-                prob, protos, pairs, clusters, n_naive_ub, p1a_deadline,
+                prob, protos, pairs, clusters, n_rigorous_ub, p1a_deadline,
                 plan.primary_order_mode, plan.prefer_pocket_clusters, timer, shared, cfg.verbose);
         }
         bool do_periodic = prob.obstacles.empty() &&
                            ((cfg.mode == "periodic") || (cfg.mode == "p2") || (cfg.mode == "auto" && plan.prefer_periodic));
         if (do_periodic && !plan.periodic_k_order.empty() &&
-            shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(2.5)) {
-            bool force_p2 = (cfg.mode == "p2");
+            shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(2.2)) {
+            bool force_p2 = (cfg.mode == "p2") && cfg.enable_p2;
             int max_k = std::min<int>(3, static_cast<int>(plan.periodic_k_order.size()));
-            double per_total = (cfg.mode == "periodic" || force_p2)
-                                   ? std::max(1.5, timer.remaining() - 2.2)
-                                   : std::min(42.0, cfg.time_limit * 0.42);
-            double each_b = per_total / static_cast<double>(max_k + (force_p2 ? 0 : 1));
+            double per_total = (cfg.mode == "periodic" || cfg.mode == "p2")
+                                   ? std::max(1.5, timer.remaining() - 2.0)
+                                   : std::min(42.0, cfg.time_limit * 0.44);
+            double each_b = per_total / static_cast<double>(max_k + ((force_p2 || !cfg.enable_p2) ? 0 : 1));
             for (int ki = 0; ki < max_k; ++ki) {
-                if (shared.best_n.load(std::memory_order_relaxed) >= n_naive_ub || timer.past_reserve(2.5)) break;
-                run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
+                if (shared.best_n.load(std::memory_order_relaxed) >= n_rigorous_ub || timer.past_reserve(2.2)) break;
+                run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
                                       plan.periodic_k_order[ki], each_b, timer, rng, shared, cfg.verbose, force_p2);
             }
-            if (!force_p2 && shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(2.5)) {
-                int k_p2 = (feats.n_inst >= 10.0) ? 1 : plan.periodic_k_order[0];
-                run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
+            if (!force_p2 && cfg.enable_p2 &&
+                shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(2.2)) {
+                int k_p2 = (plan.p2_primary_k > 0) ? plan.p2_primary_k : 1;
+                run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
                                       k_p2, each_b, timer, rng, shared, cfg.verbose, true);
             }
-            if (!timer.past_reserve(2.2)) {
+            if (!timer.past_reserve(1.9)) {
                 auto tiles = shared.get_all_tiles();
-                solve_multitile_transition_dp(prob, protos, pairs, tiles, n_naive_ub, timer, shared, cfg.verbose);
+                solve_multitile_transition_dp(
+                    prob, protos, pairs, tiles, n_rigorous_ub, timer, shared, cfg.verbose,
+                    nullptr, nullptr, cfg.enable_multiperiod);
+                if (cfg.enable_mold_cap && shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub) {
+                    solve_mold_matched_endcaps(prob, protos, pairs, tiles, cfg, timer, rng, shared, cfg.verbose);
+                }
             }
+        } else if (do_defect_bridge &&
+                   shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(2.5)) {
+            double c_b = std::min(12.0, cfg.time_limit * 0.24);
+            run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
+                                  1, c_b, timer, rng, shared, cfg.verbose, cfg.enable_p2, true /* record_only */);
+            auto tiles = shared.get_all_tiles();
+            solve_defect_bridge_crystal(prob, protos, pairs, tiles, cfg, timer, shared, cfg.verbose);
         }
         if (cfg.mode != "periodic" && cfg.mode != "p2" &&
-            shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(2.2)) {
+            shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(2.0)) {
             if (shared.best_n.load(std::memory_order_relaxed) == 0) {
                 std::vector<ItemSpecTF> cand;
                 double mx = 0.0;
@@ -4496,8 +5525,8 @@ int main(int argc, char** argv) {
                 }
             }
             int attempt = 0;
-            while (shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(2.2)) {
-                bool gained = try_push_plus_one(prob, protos, pairs, clusters, shared, timer, rng, cfg.verbose, attempt);
+            while (shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(1.8)) {
+                bool gained = try_push_plus_one(prob, protos, pairs, clusters, cfg, shared, timer, rng, cfg.verbose, attempt);
                 if (gained) attempt = 0;
                 else {
                     attempt++;
@@ -4507,7 +5536,7 @@ int main(int argc, char** argv) {
         }
     } else {
         // ====================================================================
-        // Lock-Free Multi-Thread Portfolio (Frieze p1 + Frieze p2 + Mix-DP + P2)
+        // Lock-Free Multi-Thread Portfolio (Frieze p2->p1 Cascade + p1 + 2-Hop Mix-DP + Mold-Cap + P2)
         // ====================================================================
         bool allow_periodic = prob.obstacles.empty() && !plan.periodic_k_order.empty() &&
                               (cfg.mode == "periodic" || cfg.mode == "p2" || (cfg.mode == "auto" && plan.prefer_periodic));
@@ -4518,20 +5547,25 @@ int main(int argc, char** argv) {
             FastRNG wrng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(worker_id + 17)));
             int attempt = seed_offset;
             uint64_t last_dp_ver = 0;
-            while (shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(1.5)) {
+            while (shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(1.4)) {
                 if (shared.best_n.load(std::memory_order_relaxed) == 0 && timer.elapsed() < 1.5) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(80));
                     continue;
                 }
-                if (prob.obstacles.empty()) {
-                    uint64_t cur_ver = shared.pool_version.load(std::memory_order_relaxed);
-                    if (cur_ver > last_dp_ver) {
-                        last_dp_ver = cur_ver;
-                        auto tiles = shared.get_all_tiles();
-                        solve_multitile_transition_dp(prob, protos, pairs, tiles, n_naive_ub, timer, shared, cfg.verbose);
+                uint64_t cur_ver = shared.pool_version.load(std::memory_order_relaxed);
+                if (cur_ver > last_dp_ver) {
+                    last_dp_ver = cur_ver;
+                    auto tiles = shared.get_all_tiles();
+                    if (prob.obstacles.empty()) {
+                        solve_multitile_transition_dp(
+                            prob, protos, pairs, tiles, n_rigorous_ub, timer, shared, cfg.verbose,
+                            nullptr, nullptr, cfg.enable_multiperiod);
+                    } else if (do_defect_bridge) {
+                        solve_defect_bridge_crystal(prob, protos, pairs, tiles, cfg, timer, shared, cfg.verbose);
                     }
                 }
-                bool gained = try_push_plus_one(prob, protos, pairs, clusters, shared, timer, wrng, cfg.verbose, attempt);
+                if (shared.best_n.load(std::memory_order_relaxed) >= n_rigorous_ub || timer.past_reserve(1.4)) break;
+                bool gained = try_push_plus_one(prob, protos, pairs, clusters, cfg, shared, timer, wrng, cfg.verbose, attempt);
                 if (gained) attempt = seed_offset;
                 else {
                     attempt += 2;
@@ -4546,22 +5580,22 @@ int main(int argc, char** argv) {
 
                 if (cfg.mode == "periodic" || cfg.mode == "p2") {
                     if (plan.periodic_k_order.empty()) return;
-                    bool force_p2 = (cfg.mode == "p2");
+                    bool force_p2 = (cfg.mode == "p2") && cfg.enable_p2;
                     int k = plan.periodic_k_order[wid % plan.periodic_k_order.size()];
-                    run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
-                                          k, std::max(1.5, cfg.time_limit - 2.3), timer, wrng, shared, cfg.verbose, force_p2);
+                    run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
+                                          k, std::max(1.5, cfg.time_limit - 2.0), timer, wrng, shared, cfg.verbose, force_p2);
                     return;
                 }
 
                 if (wid == 0) {
-                    // Worker 0: Fast Constructive Portfolio -> Frieze-Group p2 (180-deg Half-Turn SO(2)!) -> Phase 2!
+                    // Worker 0: Fast Constructive Portfolio -> Frieze-Group p2 (+ Palais p2->p1(2k) Cascade!) -> Phase 2!
                     const double p1a_deadline = allow_periodic
                                                     ? std::min(4.5, cfg.time_limit * 0.18)
                                                     : std::min(12.0, cfg.time_limit * 0.25);
                     run_flat_constructive_portfolio(
-                        prob, protos, pairs, clusters, n_naive_ub, p1a_deadline,
+                        prob, protos, pairs, clusters, n_rigorous_ub, p1a_deadline,
                         plan.primary_order_mode, plan.prefer_pocket_clusters, timer, shared, cfg.verbose);
-                    if (shared.best_n.load(std::memory_order_relaxed) == 0 && !timer.past_reserve(2.3)) {
+                    if (shared.best_n.load(std::memory_order_relaxed) == 0 && !timer.past_reserve(2.2)) {
                         std::vector<ItemSpecTF> cand;
                         double mx = 0.0;
                         const std::vector<ObstacleSpec>* obs_ptr = prob.obstacles.empty() ? nullptr : &prob.obstacles;
@@ -4570,43 +5604,53 @@ int main(int argc, char** argv) {
                             try_accept_solution(prob, protos, cand, 1, mx, "flat_n1_exact", shared, cfg.verbose);
                         }
                     }
-                    // Run Frieze-Group p2 (180-deg alternating half-turn): k=1 unlocks head-to-toe interlocking at half vars!
-                    if (allow_periodic && shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(2.5)) {
-                        int k_p2_a = (feats.n_inst < 10.0 && n_naive_ub >= 4) ? 2 : 1;
-                        double p2_frac = (cfg.time_limit >= 25.0) ? 0.72 : 0.96;
-                        double p2_budget = std::max(2.5, (timer.remaining() - 1.6) * p2_frac);
-                        run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
-                                              k_p2_a, p2_budget, timer, wrng, shared, cfg.verbose, true);
-                        // Also try second Frieze-p2 k only when ample time (>= 5.5s) remains!
-                        int k_p2_b = (k_p2_a == 1 && n_naive_ub >= 4) ? 2 : 1;
-                        if (shared.best_n.load(std::memory_order_relaxed) < n_naive_ub && !timer.past_reserve(5.5)) {
-                            run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
+                    if (allow_periodic && shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(2.3)) {
+                        bool run_p2 = cfg.enable_p2;
+                        int k_p2_a = (plan.p2_primary_k > 0) ? plan.p2_primary_k
+                                                             : ((feats.n_inst < 10.0 && n_rigorous_ub >= 4) ? 2 : 1);
+                        double p2_frac = (cfg.time_limit >= 25.0) ? 0.74 : 0.94;
+                        double p2_budget = std::max(2.4, (timer.remaining() - 1.6) * p2_frac);
+                        run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
+                                              k_p2_a, p2_budget, timer, wrng, shared, cfg.verbose, run_p2);
+                        int k_p2_b = (k_p2_a == 1 && n_rigorous_ub >= 4) ? 2 : 1;
+                        if (k_p2_b != k_p2_a &&
+                            shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(5.5)) {
+                            run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
                                                   k_p2_b, std::max(2.0, timer.remaining() - 1.6),
-                                                  timer, wrng, shared, cfg.verbose, true);
+                                                  timer, wrng, shared, cfg.verbose, run_p2);
                         }
                     }
                     phase2_worker_loop(wid, 0);
                 } else if (wid == 1 && allow_periodic) {
-                    // Worker 1: Full-budget Primary Frieze-p1 Periodic k (preserves 100% of V6 p1 power!)
+                    // Worker 1: Full-budget Primary Frieze-p1 Periodic k
                     int k_pri = plan.periodic_k_order[0];
-                    double per_b = std::max(2.0, cfg.time_limit - 1.6);
-                    run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
+                    double per_b = std::max(2.0, cfg.time_limit - 1.7);
+                    run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
                                           k_pri, per_b, timer, wrng, shared, cfg.verbose, false);
+                    phase2_worker_loop(wid, 1);
+                } else if (wid == 1 && do_defect_bridge) {
+                    // Worker 1 (Obstacle Mode): Defect-Free Crystal Synthesis -> Defect-Zone Crystal Bridging -> Phase 2!
+                    double c_b = std::min(14.0, std::max(2.5, cfg.time_limit * 0.28));
+                    run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
+                                          1, c_b, timer, wrng, shared, cfg.verbose, cfg.enable_p2, true /* record_only */);
+                    auto tiles = shared.get_all_tiles();
+                    solve_defect_bridge_crystal(prob, protos, pairs, tiles, cfg, timer, shared, cfg.verbose);
                     phase2_worker_loop(wid, 1);
                 } else if (wid == 2 && allow_periodic && plan.periodic_k_order.size() >= 2) {
                     // Worker 2: Secondary Frieze-p1 Periodic k -> Tertiary k -> Phase 2
                     int k_sec = plan.periodic_k_order[1];
-                    double per_b = std::max(2.0, (plan.periodic_k_order.size() >= 3 ? cfg.time_limit * 0.68 : cfg.time_limit - 1.6));
-                    run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
+                    double per_b = std::max(2.0, (plan.periodic_k_order.size() >= 3 ? cfg.time_limit * 0.66 : cfg.time_limit - 1.7));
+                    run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
                                           k_sec, per_b, timer, wrng, shared, cfg.verbose, false);
-                    if (plan.periodic_k_order.size() >= 3 && !timer.past_reserve(3.2)) {
-                        run_periodic_strategy(prob, protos, pairs, clusters, A_set, n_naive_ub,
-                                              plan.periodic_k_order[2], std::max(2.0, timer.remaining() - 1.6),
+                    if (plan.periodic_k_order.size() >= 3 &&
+                        shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub && !timer.past_reserve(3.2)) {
+                        run_periodic_strategy(prob, protos, pairs, clusters, cfg, A_set, n_rigorous_ub,
+                                              plan.periodic_k_order[2], std::max(2.0, timer.remaining() - 1.7),
                                               timer, wrng, shared, cfg.verbose, false);
                     }
                     phase2_worker_loop(wid, 2);
                 } else {
-                    // Worker 3+: Live Multi-Tile Transition DP + Diversified Phase 2 Compression!
+                    // Worker 3+: Live 2-Hop Mix-DP + Mold-Matched End-Caps + Diversified Phase 2 Compression!
                     while (shared.best_n.load(std::memory_order_relaxed) == 0 && timer.elapsed() < 2.0) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(60));
                     }
@@ -4619,12 +5663,20 @@ int main(int argc, char** argv) {
             if (th.joinable()) th.join();
         }
 
-        // Final post-join Exact Seam-Aware Multi-Tile Transition DP over the complete final p1+p2 tile pool!
-        if (prob.obstacles.empty() && shared.best_n.load(std::memory_order_relaxed) < n_naive_ub &&
-            timer.remaining() > 0.45) {
+        // Final post-join Exact 2-Hop Mix-DP + Mold-Matched End-Cap Synthesis over the complete crystal pool!
+        if (prob.obstacles.empty() && shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub &&
+            timer.remaining() > 0.50) {
             auto final_tiles = shared.get_all_tiles();
             if (!final_tiles.empty()) {
-                solve_multitile_transition_dp(prob, protos, pairs, final_tiles, n_naive_ub, timer, shared, cfg.verbose);
+                solve_multitile_transition_dp(
+                    prob, protos, pairs, final_tiles, n_rigorous_ub, timer, shared, cfg.verbose,
+                    nullptr, nullptr, cfg.enable_multiperiod);
+                if (cfg.enable_mold_cap &&
+                    shared.best_n.load(std::memory_order_relaxed) < n_rigorous_ub &&
+                    timer.remaining() > 0.85) {
+                    FastRNG frng(cfg.seed ^ 0xA5A5A5A55A5A5A5AULL);
+                    solve_mold_matched_endcaps(prob, protos, pairs, final_tiles, cfg, timer, frng, shared, cfg.verbose);
+                }
             }
         }
     }
@@ -4648,7 +5700,7 @@ int main(int argc, char** argv) {
 
     if (cfg.verbose) {
         std::cerr << "[DONE] valid=1 n=" << final_cr.n
-                  << " (tight_est=" << n_tight_est << ", naive_ub=" << n_naive_ub << ")"
+                  << " (rigorous_ub=" << n_rigorous_ub << ", tight_est=" << n_tight_est << ", naive_ub=" << n_naive_ub << ")"
                   << " WA=" << std::fixed << std::setprecision(2) << final_cr.WA
                   << " util=" << (final_cr.utilization * 100.0) << "%"
                   << " min_gap=" << std::setprecision(5) << final_cr.min_gap_observed
@@ -4658,3 +5710,4 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+

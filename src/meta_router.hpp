@@ -69,10 +69,13 @@ struct ProblemFeatures {
 
 struct RouterPlan {
     std::vector<int> periodic_k_order; // Priority list of periodic tile sizes k in {1,2,3,4}
-    bool prefer_periodic = true;       // Allocate 2 workers to Periodic vs Flat
+    int p2_primary_k = 1;              // Optimal Frieze-p2 half-period kit count (cascades to p1(2*k))
+    double lambda_tension = 1.0;       // Period tension invariant Lambda = D_feret_max / dx_ideal(1)
+    bool prefer_periodic = true;       // Allocate workers to Periodic / Frieze Cascade
+    bool allow_defect_bridge = false;  // Enable periodic crystal + Defect-Bridge when obstacles are localized
     bool prefer_pocket_clusters = true;
     int primary_order_mode = 0;        // 0=AREA_DESC, 1=LENGTH_DESC, 2=HULL_DESC
-    std::string router_tag = "rule_v6";
+    std::string router_tag = "crystal_v8";
 };
 
 inline ProblemFeatures extract_problem_features(
@@ -229,42 +232,55 @@ inline RouterPlan predict_router_plan(
     bool has_obstacles,
     bool use_ml) {
     RouterPlan plan;
-    (void)D_feret_max;
+
+    auto dx_est = [&](int k) { return std::max(1.0, (k * A_set_inf) / (0.88 * std::max(1.0, W))); };
+    plan.lambda_tension = D_feret_max / dx_est(1);
+    plan.p2_primary_k = (f.n_inst <= 6.0 && n_naive_ub >= 6) ? 2 : 1;
+
+    // Multi-period winding supports horizontal span up to 6*dx in p1 (and 12*dx in p2)
+    auto k_fits = [&](int k) {
+        if (k <= 0 || k > n_naive_ub) return false;
+        if (k == 1 && f.n_inst < 10.0 && f.n_tight_est > 14.0 && plan.lambda_tension < 1.35) {
+            // Very few pieces without high tension prefer k >= 2 in p1 (p2 already covers k=1!)
+            return false;
+        }
+        return (6.0 * dx_est(k) > obb_wid_max + 2.0);
+    };
+
     if (has_obstacles) {
         plan.prefer_periodic = false;
-        plan.prefer_pocket_clusters = (f.pocket_capacity_ratio > 0.01);
-        plan.router_tag = "defect_flat";
+        plan.prefer_pocket_clusters = (f.min_solidity < 0.82 || f.pocket_capacity_ratio > 0.01);
+        for (int k : {1, 2}) {
+            if (k <= n_naive_ub && 6.0 * dx_est(k) > obb_wid_max + 2.0) {
+                plan.periodic_k_order.push_back(k);
+            }
+        }
+        plan.allow_defect_bridge = (f.n_tight_est >= 8.0 && !plan.periodic_k_order.empty());
+        plan.router_tag = plan.allow_defect_bridge ? "defect_bridge" : "defect_flat";
         return plan;
     }
 
-    auto dx_est = [&](int k) { return (k * A_set_inf) / (0.90 * W); };
-    auto k_fits = [&](int k) {
-        if (k <= 0 || k > n_naive_ub) return false;
-        if (k == 1) {
-            return (f.n_inst >= 14.0 || f.n_tight_est <= 10.0) &&
-                   (dx_est(1) > obb_wid_max + 5.0);
-        }
-        return dx_est(k) > obb_wid_max + 5.0;
-    };
-
-    bool is_ood = (f.circle_frac > 0.05 || f.max_verts > 150.0 || f.max_feret_over_W > 0.90);
+    bool is_ood = (f.circle_frac > 0.05 || f.max_verts > 150.0 || f.max_feret_over_W > 0.90 || plan.lambda_tension > 2.15);
     if (!use_ml || is_ood) {
-        plan.router_tag = is_ood ? "ood_safe_rule" : "rule_fixed";
-        if (f.n_inst >= 24.0) {
+        plan.router_tag = (plan.lambda_tension > 2.15) ? "frieze_shingle" : (is_ood ? "ood_crystal" : "crystal_rule");
+        if (plan.lambda_tension > 2.15) {
+            // High tension (long pieces vs single-kit pitch, e.g. GARDEYN4, 5): prioritize k=2, 3, 1 multi-period shingling!
+            for (int k : {2, 3, 1, 4}) if (k <= n_naive_ub && 6.0 * dx_est(k) > obb_wid_max + 2.0) plan.periodic_k_order.push_back(k);
+        } else if (f.n_inst >= 24.0) {
             for (int k : {1, 2, 3}) if (k_fits(k)) plan.periodic_k_order.push_back(k);
         } else {
             for (int k : {2, 3, 1}) if (k_fits(k)) plan.periodic_k_order.push_back(k);
         }
         if (plan.periodic_k_order.empty()) {
-            for (int k : {2, 3, 4, 1}) if (k_fits(k)) plan.periodic_k_order.push_back(k);
+            for (int k : {2, 3, 4, 1}) if (k <= n_naive_ub) plan.periodic_k_order.push_back(k);
         }
-        plan.prefer_periodic = (f.n_tight_est >= 6.0 && !plan.periodic_k_order.empty());
+        plan.prefer_periodic = (f.n_tight_est >= 5.0 && !plan.periodic_k_order.empty());
         plan.prefer_pocket_clusters = (f.min_solidity < 0.78 || f.pocket_capacity_ratio > 0.015);
         plan.primary_order_mode = (f.min_solidity < 0.65) ? 2 : 0;
         return plan;
     }
 
-    // Trained MLP Meta-Router Inference (< 50 us CPU, 0 external dependencies)
+    // Crystal-Regime + Learned Expected-Regret Router (< 50 us CPU, 0 external dependencies)
     auto probs = router_weights::infer_probs(f.to_vec());
     std::vector<std::pair<double, int>> k_scores;
     for (int k = 1; k <= 3; ++k) {
@@ -276,7 +292,7 @@ inline RouterPlan predict_router_plan(
     for (const auto& kv : k_scores) plan.periodic_k_order.push_back(kv.second);
     if (f.n_tight_est >= 28.0 && k_fits(4)) plan.periodic_k_order.push_back(4);
     if (plan.periodic_k_order.empty()) {
-        for (int k : {2, 3, 4, 1}) if (k_fits(k)) plan.periodic_k_order.push_back(k);
+        for (int k : {2, 3, 4, 1}) if (k <= n_naive_ub) plan.periodic_k_order.push_back(k);
     }
 
     double p_periodic = probs[1] + probs[2] + probs[3];
@@ -286,7 +302,7 @@ inline RouterPlan predict_router_plan(
 
     int top_c = 0;
     for (int c = 1; c < 4; ++c) if (probs[c] > probs[top_c]) top_c = c;
-    static constexpr const char* kTags[4] = {"ml_flat", "ml_k1", "ml_k2", "ml_k3"};
+    static constexpr const char* kTags[4] = {"crystal_flat", "crystal_k1", "crystal_k2", "crystal_k3"};
     plan.router_tag = kTags[top_c];
     return plan;
 }

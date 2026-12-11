@@ -322,8 +322,17 @@ int main() {
         vbd_cde.add_item(0, {720.0, 190.0, kPi + 0.15});
         vbd_cde.add_item(0, {920.0, 95.0, -0.10});
         vbd_cde.add_item(0, {1120.0, 195.0, kPi});
-        vbd_cde.add_item(1, {420.0, 240.0, 0.0});
+        vbd_cde.add_item(1, {435.0, 240.0, 0.0});
         vbd_cde.add_item(1, {830.0, 235.0, 0.0});
+
+        {
+            EvalBuffer init_eb;
+            bool init_feas = true;
+            for (int i = 0; i < static_cast<int>(vbd_cde.items.size()); ++i) {
+                if (!vbd_cde.is_feasible(vbd_cde.items[i].type_idx, vbd_cde.items[i].tf, i, init_eb)) init_feas = false;
+            }
+            check(init_feas, "Barrier-VBD initial 8-body layout is strictly feasible");
+        }
 
         BarrierVBDConfig vcfg;
         vcfg.num_passes = 14;
@@ -394,6 +403,57 @@ int main() {
             if (bandit.select_arm(ctxB, mrng, all_ok) == 1) hitsB++;
         }
         check(hitsA >= 24 && hitsB >= 24, "GeoBandit-LNS d-LinTS learns distinct contextual best arms (>=80% acc)");
+    }
+
+    // =========================================================================
+    // 8. FriezeCascade-MoldCap Primitives: PocketAnchor, Multi-Period Shingling, Ghost Mold
+    // =========================================================================
+    {
+        // 8a. Convex-Deficiency PocketAnchor on U-shape (120x160 pocket => PoI radius ~ 60 mm!)
+        const auto& u_pp = protos[1];
+        check(!u_pp.pocket_anchors.empty(), "U-shape extracts >= 1 Convex-Deficiency PocketAnchor");
+        if (!u_pp.pocket_anchors.empty()) {
+            Pt p = u_pp.pocket_anchors[0].pos;
+            check(u_pp.pocket_anchors[0].radius >= 45.0, "U-shape PocketAnchor PoI radius >= 45 mm");
+            check(point_in_polygon(p, u_pp.local_verts) == 0 && point_in_polygon(p, u_pp.hull_verts) != 0,
+                  "U-shape PocketAnchor lies strictly inside Hull(U) \\ U");
+        }
+
+        // 8b. Multi-period winding (w_x ~ 290 mm > 3 * dx = 285 mm): tilted shingling feasible vs horizontal self-overlap rejected!
+        PieceSpec bar;
+        bar.id = "BAR"; bar.quantity = 1; bar.is_circle = false;
+        bar.vertices = {{0, 0}, {300, 0}, {300, 24}, {0, 24}};
+        std::vector<PieceProto> bar_pps = {preprocess_piece(bar, 0, 2000.0, 400.0)};
+
+        CDE mp_cde;
+        mp_cde.init(bar_pps, 95.0 /* dx = 95 mm < 300/3! */, 400.0, true, false, 1.002, false);
+        mp_cde.allow_multiperiod_winding = true;
+        mp_cde.set_max_periodic_span(1800.0);
+        EvalBuffer eb;
+        // Tilted at 0.36 rad: perp separation between period-95 copies is 95*sin(0.36) - 24 = 33.5 - 24 = 9.5 mm > 1.002 mm!
+        check(mp_cde.is_feasible(0, {45.0, 200.0, 0.36}, -1, eb),
+              "Multi-period p1 accepts tilted bar spanning > 3 periods when shingled cleanly");
+        // Horizontal at 0.0 rad: period-95 copies overlap head-to-tail!
+        check(!mp_cde.is_feasible(0, {45.0, 200.0, 0.0}, -1, eb),
+              "Multi-period p1 rejects horizontal bar self-overlapping across period dx=95");
+
+        // 8c. Ghost Mold (add_ghost_item) polygon + circle clearance & circle-inside-ghost-U-pocket
+        CDE mold_cde;
+        mold_cde.init(protos, 600.0, 600.0, false, false, 1.002, false);
+        mold_cde.add_ghost_item(1, {200.0, 200.0, 0.0}, false); // Frozen U-shape at (200, 200)
+        mold_cde.add_ghost_item(3, {450.0, 200.0, 0.0}, false); // Frozen R=30 circle at (450, 200)
+        // Circle R=30 placed directly at U-shape's transformed PocketAnchor is feasible!
+        if (!u_pp.pocket_anchors.empty()) {
+            Pt wp{200.0 + u_pp.pocket_anchors[0].pos.x, 200.0 + u_pp.pocket_anchors[0].pos.y};
+            check(mold_cde.is_feasible(3, {wp.x, wp.y, 0.0}, -1, eb),
+                  "Circle R=30 fits feasibly at U-shape ghost mold PocketAnchor");
+        }
+        // Circle R=30 placed 60.5 mm from ghost circle R=30 (gap 0.5 mm < 1.002 mm) is rejected!
+        check(!mold_cde.is_feasible(3, {450.0 + 60.5, 200.0, 0.0}, -1, eb),
+              "Ghost circle mold enforces exact g_eff >= 1.002 mm clearance");
+        // Circle R=30 placed 61.2 mm from ghost circle R=30 (gap 1.2 mm > 1.002 mm) is accepted!
+        check(mold_cde.is_feasible(3, {450.0 + 61.2, 200.0, 0.0}, -1, eb),
+              "Ghost circle mold accepts valid 1.2 mm clearance");
     }
 
     std::cout << "=== CDE UNIT TEST SUMMARY: PASS=" << g_pass << " FAIL=" << g_fail << " ===\n";

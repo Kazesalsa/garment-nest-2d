@@ -1083,6 +1083,108 @@ inline RigidFitResult fit_rigid_2d(const std::vector<Pt>& P, const std::vector<P
 // Preprocessed Piece Prototype (invariant center C0, Hull, OBB, Theta_valid,
 // Smart Angles, Multi-PoI + Spine Disks, Outer Simplified Proxy)
 // ============================================================================
+struct PocketAnchor {
+    Pt pos{0.0, 0.0};              // Local coordinates relative to PieceProto origin
+    double radius = 0.0;           // Inscribed circle radius inside Hull(P) \ P
+    double area = 0.0;             // Area of the concave pocket component
+    double bridge_angle = 0.0;     // Alignment angle of the hull bridge closing this pocket
+    double inner_wall_angle = 0.0; // Angle of the longest inner concave wall of this pocket
+};
+
+inline std::vector<PocketAnchor> compute_pocket_anchors(
+    const std::vector<Pt>& poly_in,
+    const std::vector<Pt>& hull) {
+    std::vector<PocketAnchor> out;
+    const size_t n = poly_in.size();
+    const size_t h = hull.size();
+    if (n < 4 || h < 3) return out;
+
+    std::vector<Pt> poly = poly_in;
+    if (polygon_signed_area(poly) < 0.0) {
+        std::reverse(poly.begin(), poly.end());
+    }
+
+    // Map each CCW hull vertex to its cyclic index along CCW poly
+    std::vector<size_t> h_idx;
+    h_idx.reserve(h);
+    size_t search_start = 0;
+    for (size_t m = 0; m < h; ++m) {
+        size_t best_k = n;
+        double best_d2 = 1e-12;
+        for (size_t step = 0; step < n; ++step) {
+            size_t k = (search_start + step) % n;
+            double d2 = dist2(hull[m], poly[k]);
+            if (d2 <= best_d2) {
+                best_d2 = d2;
+                best_k = k;
+                if (d2 == 0.0) break;
+            }
+        }
+        if (best_k == n) return out;
+        h_idx.push_back(best_k);
+        search_start = best_k;
+    }
+
+    for (size_t m = 0; m < h; ++m) {
+        size_t u = h_idx[m];
+        size_t v = h_idx[(m + 1 == h) ? 0 : (m + 1)];
+        if (u == v || ((u + 1) % n) == v) continue;
+
+        // Construct exact pocket polygon: hull bridge u -> v followed by reversed concave chain v -> ... -> u+1
+        std::vector<Pt> pocket;
+        pocket.push_back(poly[u]);
+        pocket.push_back(poly[v]);
+        double max_wall_len2 = -1.0;
+        Pt best_wall_vec = poly[v] - poly[u];
+        size_t prev_idx = v;
+        size_t cur = (v + n - 1) % n;
+        size_t guard = 0;
+        while (true) {
+            Pt wv = poly[cur] - poly[prev_idx];
+            double wl2 = wv.x * wv.x + wv.y * wv.y;
+            if (wl2 > max_wall_len2) {
+                max_wall_len2 = wl2;
+                best_wall_vec = wv;
+            }
+            if (cur == u || guard > n) break;
+            pocket.push_back(poly[cur]);
+            prev_idx = cur;
+            cur = (cur + n - 1) % n;
+            ++guard;
+        }
+        if (pocket.size() < 3) continue;
+        double s_area = polygon_signed_area(pocket);
+        double p_area = std::fabs(s_area);
+        if (p_area < 250.0) continue;
+        if (s_area < 0.0) std::reverse(pocket.begin(), pocket.end());
+
+        Pt bridge = poly[v] - poly[u];
+        double b_ang = wrap_angle(std::atan2(bridge.y, bridge.x));
+        double w_ang = (max_wall_len2 > 1e-12) ? wrap_angle(std::atan2(best_wall_vec.y, best_wall_vec.x)) : b_ang;
+
+        std::vector<Disk> found_pois;
+        Disk d1 = compute_single_poi(pocket, found_pois, 0.25);
+        if (d1.r >= 3.0 && point_in_polygon(d1.c, hull) > 0 && point_in_polygon(d1.c, poly) == 0) {
+            out.push_back({d1.c, d1.r, p_area, b_ang, w_ang});
+            found_pois.push_back(d1);
+            // For large deep pockets (U-shapes / C-arcs / L-frames), extract a second disjoint pocket PoI
+            if (p_area >= 2500.0) {
+                Disk d2 = compute_single_poi(pocket, found_pois, 0.35);
+                if (d2.r >= std::max(4.0, 0.38 * d1.r) &&
+                    point_in_polygon(d2.c, hull) > 0 && point_in_polygon(d2.c, poly) == 0) {
+                    out.push_back({d2.c, d2.r, p_area, b_ang, w_ang});
+                }
+            }
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const PocketAnchor& a, const PocketAnchor& b) {
+        return a.radius > b.radius;
+    });
+    if (out.size() > 6) out.resize(6);
+    return out;
+}
+
 struct PieceProto {
     int type_idx = 0;
     std::string id;
@@ -1109,6 +1211,7 @@ struct PieceProto {
     std::vector<AngleInterval> valid_angles;
     std::vector<double> smart_angles; // 4 OBB + Top-3 Hull filtered by valid_angles
     std::vector<Disk> disks;          // Multi-PoI + Spine Disks (in local coords); disks[0].c is PoI #1!
+    std::vector<PocketAnchor> pocket_anchors; // Precomputed Hull(P)\P PoI anchors for O(1) pocket teleport!
 };
 
 inline PieceProto preprocess_piece(const PieceSpec& spec, int idx, double L, double W) {
@@ -1180,7 +1283,11 @@ inline PieceProto preprocess_piece(const PieceSpec& spec, int idx, double L, dou
         }
     }
 
-    pp.disks = compute_surrogate_disks(pp.local_verts, pp.calipers, 8);
+    const int max_surr = (pp.solidity < 0.72) ? 16 : 12;
+    pp.disks = compute_surrogate_disks(pp.local_verts, pp.calipers, max_surr);
+    if (pp.solidity < 0.94 && (pp.hull_area - pp.area) >= 250.0) {
+        pp.pocket_anchors = compute_pocket_anchors(pp.local_verts, pp.hull_verts);
+    }
     pp.outer_verts = simplify_outer_conservative(pp.local_verts, 0.25, 0.0015);
     return pp;
 }
